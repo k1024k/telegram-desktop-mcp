@@ -1,0 +1,1194 @@
+From 04a6160df929bb39d5a97e3e152b29fcc2f58640 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 21:26:48 +0800
+Subject: [PATCH 23/30] Add transcription, admined channels, reporting and
+ media variant commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 1156 ++++++++++++++++++
+ 1 file changed, 1156 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index d57d2eed97..94828df935 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -20524,6 +20524,1131 @@ void RunGetAvailableEffectsCommand(
+ 	}).send();
+ }
+ 
++void RunTranscribeVoiceCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	auto messageId = 0;
++	if (!ParseInt(
++			args,
++			u"message_id"_q,
++			0,
++			1,
++			0x7FFFFFFF,
++			&messageId,
++			&error)
++		|| messageId <= 0) {
++		if (error.isEmpty()) {
++			error = u"message_id must be an integer in range 1..2147483647"_q;
++		}
++		done(Error(error));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	struct TranscribeState {
++		Callback done;
++		QString chatId;
++		int messageId = 0;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<TranscribeState>();
++	state->done = std::move(done);
++	state->chatId = QString::number(peer->id.value);
++	state->messageId = messageId;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Transcribing voice message timed out."_q));
++	});
++	session->api().request(MTPmessages_TranscribeAudio(
++		peer->input(),
++		MTP_int(messageId)
++	)).done([=](const MTPmessages_TranscribedAudio &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto &data = result.data();
++		auto response = QJsonObject();
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"message_id"_q, state->messageId);
++		response.insert(u"pending"_q, data.is_pending());
++		response.insert(
++			u"transcription_id"_q,
++			QString::number(data.vtranscription_id().v));
++		response.insert(u"text"_q, qs(data.vtext()));
++		if (const auto num = data.vtrial_remains_num()) {
++			response.insert(u"trial_remains_num"_q, int(num->v));
++		}
++		if (const auto date = data.vtrial_remains_until_date()) {
++			response.insert(
++				u"trial_remains_until_date"_q,
++				int(date->v));
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Transcribe voice failed: "_q + failError.type()));
++	}).send();
++}
++
++void RunGetAdminedPublicChannelsCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto byLocation = false;
++	auto checkLimit = false;
++	if (!ParseBool(args, u"by_location"_q, false, &byLocation, &error)
++		|| !ParseBool(
++			args,
++			u"check_limit"_q,
++			false,
++			&checkLimit,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	struct AdminedState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<AdminedState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Loading admined public channels timed out."_q));
++	});
++	using Flag = MTPchannels_GetAdminedPublicChannels::Flag;
++	const auto flags = (byLocation ? Flag::f_by_location : Flag())
++		| (checkLimit ? Flag::f_check_limit : Flag());
++	session->api().request(MTPchannels_GetAdminedPublicChannels(
++		MTP_flags(flags)
++	)).done([=](const MTPmessages_Chats &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto list = QJsonArray();
++		auto total = 0;
++		const auto appendChats = [&](const MTPVector<MTPChat> &chats) {
++			for (const auto &chat : chats.v) {
++				const auto peer = strong->data().processChat(chat);
++				auto object = SerializePeerChat(peer);
++				object.insert(u"about"_q, peer->about());
++				object.insert(u"verified"_q, peer->isVerified());
++				object.insert(u"premium"_q, peer->isPremium());
++				if (const auto ch = peer->asChannel()) {
++					object.insert(u"broadcast"_q, ch->isBroadcast());
++					object.insert(u"megagroup"_q, ch->isMegagroup());
++					object.insert(u"forum"_q, ch->isForum());
++					object.insert(u"is_public"_q, ch->isPublic());
++					object.insert(u"am_in"_q, ch->amParticipant());
++					object.insert(u"am_creator"_q, ch->amCreator());
++					if (ch->membersCountKnown()) {
++						object.insert(
++							u"members_count"_q,
++							ch->membersCount());
++					}
++					auto usernames = QJsonArray();
++					for (const auto &name : ch->usernames()) {
++						usernames.append(name);
++					}
++					object.insert(u"usernames"_q, usernames);
++				}
++				list.append(object);
++			}
++		};
++		result.match([&](const MTPDmessages_chats &data) {
++			appendChats(data.vchats());
++			total = int(data.vchats().v.size());
++		}, [&](const MTPDmessages_chatsSlice &data) {
++			appendChats(data.vchats());
++			total = int(data.vcount().v);
++		});
++		auto response = QJsonObject();
++		response.insert(u"channels"_q, list);
++		response.insert(u"count"_q, int(list.size()));
++		response.insert(u"total"_q, total);
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Get admined public channels failed: "_q
++				+ failError.type()));
++	}).send();
++}
++
++void RunReportMessagesCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	auto ids = std::vector<int>();
++	if (!ParseMessageIds(args, 100, &ids, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto optionBytes = QByteArray();
++	const auto optionValue = args.value(u"option"_q);
++	if (!optionValue.isUndefined() && !optionValue.isNull()) {
++		if (!optionValue.isString()) {
++			done(Error(u"option must be a string."_q));
++			return;
++		}
++		const auto text = optionValue.toString().trimmed();
++		if (!text.isEmpty()) {
++			optionBytes = QByteArray::fromBase64(text.toLatin1());
++		}
++	}
++	auto comment = QString();
++	const auto commentValue = args.value(u"comment"_q);
++	if (!commentValue.isUndefined() && !commentValue.isNull()) {
++		if (!commentValue.isString()) {
++			done(Error(u"comment must be a string."_q));
++			return;
++		}
++		comment = commentValue.toString();
++	}
++	if (comment.size() > kMaxMessageText) {
++		done(Error(
++			u"comment is too long (maximum is "_q
++			+ QString::number(kMaxMessageText)
++			+ u" characters)."_q));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	struct ReportState {
++		Callback done;
++		QString chatId;
++		QJsonArray ids;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<ReportState>();
++	state->done = std::move(done);
++	state->chatId = QString::number(peer->id.value);
++	auto apiIds = QVector<MTPint>();
++	apiIds.reserve(int(ids.size()));
++	for (const auto id : ids) {
++		apiIds.push_back(MTP_int(id));
++		state->ids.append(id);
++	}
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Reporting messages timed out."_q));
++	});
++	session->api().request(MTPmessages_Report(
++		peer->input(),
++		MTP_vector<MTPint>(apiIds),
++		MTP_bytes(optionBytes),
++		MTP_string(comment)
++	)).done([=](const MTPReportResult &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = QJsonObject();
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"message_ids"_q, state->ids);
++		result.match([&](const MTPDreportResultChooseOption &data) {
++			response.insert(u"result"_q, u"choose_option"_q);
++			response.insert(u"title"_q, qs(data.vtitle()));
++			auto options = QJsonArray();
++			for (const auto &tl : data.voptions().v) {
++				auto item = QJsonObject();
++				item.insert(
++					u"option"_q,
++					QString::fromLatin1(
++						tl.data().voption().v.toBase64()));
++				item.insert(u"text"_q, qs(tl.data().vtext()));
++				options.append(item);
++			}
++			response.insert(u"options"_q, options);
++		}, [&](const MTPDreportResultAddComment &data) {
++			response.insert(u"result"_q, u"add_comment"_q);
++			response.insert(u"optional"_q, data.is_optional());
++			response.insert(
++				u"option"_q,
++				QString::fromLatin1(data.voption().v.toBase64()));
++		}, [&](const MTPDreportResultReported &) {
++			response.insert(u"result"_q, u"reported"_q);
++			response.insert(u"reported"_q, true);
++		});
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Report failed: "_q + failError.type()));
++	}).send();
++}
++
++void RunReportSpamCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto idsValue = args.value(u"message_ids"_q);
++	const auto hasIds = !idsValue.isUndefined() && !idsValue.isNull();
++	auto ids = std::vector<int>();
++	if (hasIds && !ParseMessageIds(args, 100, &ids, &error)) {
++		done(Error(error));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	struct ReportSpamState {
++		Callback done;
++		QString chatId;
++		QString senderId;
++		QJsonArray ids;
++		QString mode;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<ReportSpamState>();
++	state->done = std::move(done);
++	state->chatId = QString::number(peer->id.value);
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Reporting spam timed out."_q));
++	});
++	const auto finish = [=](bool reported) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = QJsonObject();
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"mode"_q, state->mode);
++		response.insert(u"reported"_q, reported);
++		if (!state->senderId.isEmpty()) {
++			response.insert(u"sender_id"_q, state->senderId);
++			response.insert(u"message_ids"_q, state->ids);
++		}
++		state->done(Ok(response));
++	};
++	const auto fail = [=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Report spam failed: "_q + failError.type()));
++	};
++	if (hasIds) {
++		const auto channel = peer->asChannel();
++		if (!channel) {
++			state->finished = true;
++			state->done(Error(
++				u"chat must be a channel or supergroup when "
++				u"message_ids are provided."_q));
++			return;
++		}
++		const auto senderValue = args.value(u"sender"_q);
++		if (!senderValue.isString()
++			|| senderValue.toString().trimmed().isEmpty()) {
++			state->finished = true;
++			state->done(Error(
++				u"sender is required when message_ids are provided."_q));
++			return;
++		}
++		const auto senderPeer = FindPeer(
++			session,
++			senderValue.toString());
++		if (!senderPeer) {
++			state->finished = true;
++			state->done(Error(
++				u"Sender chat not found in the loaded chat list: "_q
++				+ senderValue.toString()));
++			return;
++		}
++		const auto senderUser = senderPeer->asUser();
++		if (!senderUser) {
++			state->finished = true;
++			state->done(Error(u"sender must be a user."_q));
++			return;
++		}
++		state->mode = u"channel"_q;
++		state->senderId = QString::number(senderUser->id.value);
++		auto apiIds = QVector<MTPint>();
++		apiIds.reserve(int(ids.size()));
++		for (const auto id : ids) {
++			apiIds.push_back(MTP_int(id));
++			state->ids.append(id);
++		}
++		session->api().request(MTPchannels_ReportSpam(
++			channel->inputChannel(),
++			senderUser->input(),
++			MTP_vector<MTPint>(apiIds)
++		)).done([=](const MTPBool &result) {
++			finish(mtpIsTrue(result));
++		}).fail(fail).send();
++	} else {
++		state->mode = u"messages"_q;
++		session->api().request(MTPmessages_ReportSpam(
++			peer->input()
++		)).done([=](const MTPBool &result) {
++			finish(mtpIsTrue(result));
++		}).fail(fail).send();
++	}
++}
++
++void RunSendExternalMediaCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto urlValue = args.value(u"url"_q);
++	if (!urlValue.isString() || urlValue.toString().trimmed().isEmpty()) {
++		done(Error(u"url is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto url = urlValue.toString().trimmed();
++	if (!url.startsWith(u"http://"_q, Qt::CaseInsensitive)
++		&& !url.startsWith(u"https://"_q, Qt::CaseInsensitive)) {
++		done(Error(u"url must start with http:// or https://."_q));
++		return;
++	}
++	auto kind = QString(u"photo"_q);
++	const auto kindValue = args.value(u"kind"_q);
++	if (!kindValue.isUndefined() && !kindValue.isNull()) {
++		if (!kindValue.isString()) {
++			done(Error(u"kind must be \"photo\" or \"document\"."_q));
++			return;
++		}
++		const auto text = kindValue.toString().trimmed().toLower();
++		if (!text.isEmpty()) {
++			kind = text;
++		}
++		if (kind != u"photo"_q && kind != u"document"_q) {
++			done(Error(u"kind must be \"photo\" or \"document\"."_q));
++			return;
++		}
++	}
++	auto caption = QString();
++	auto tags = TextWithTags::Tags();
++	if (!ParseExtraSendCaption(args, &caption, &tags, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto spoiler = false;
++	if (!ParseBool(args, u"spoiler"_q, false, &spoiler, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto ttlSeconds = 0;
++	if (!ParseInt(
++			args,
++			u"ttl_seconds"_q,
++			0,
++			0,
++			0x7FFFFFFF,
++			&ttlSeconds,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto replyToId = 0;
++	if (!ParseInt(
++			args,
++			u"reply_to_id"_q,
++			0,
++			0,
++			0x7FFFFFFF,
++			&replyToId,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	const auto history = session->data().history(peer);
++	auto action = Api::SendAction(history);
++	if (replyToId > 0) {
++		action.replyTo = FullReplyTo{
++			.messageId = FullMsgId(peer->id, MsgId(replyToId)),
++		};
++	}
++	auto scheduled = false;
++	auto scheduleDate = 0;
++	if (!ParseSendOptions(
++			args,
++			&action,
++			&scheduled,
++			&scheduleDate,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto left = TextWithEntities{
++		caption,
++		TextUtilities::ConvertTextTagsToEntities(tags),
++	};
++	const auto prepareFlags = Ui::ItemTextOptions(
++		history,
++		session->user()).flags;
++	TextUtilities::PrepareForSending(left, prepareFlags);
++	TextUtilities::Trim(left);
++	const auto sentEntities = Api::EntitiesToMTP(
++		session,
++		left.entities,
++		Api::ConvertOption::SkipLocal);
++	struct ExternalMediaState {
++		QString chatId;
++		QString kind;
++		bool scheduled = false;
++		int scheduleDate = 0;
++		std::shared_ptr<SendRecord> record;
++		Callback done;
++		bool finished = false;
++		rpl::lifetime lifetime;
++	};
++	const auto state = std::make_shared<ExternalMediaState>();
++	state->chatId = QString::number(peer->id.value);
++	state->kind = kind;
++	state->scheduled = scheduled;
++	state->scheduleDate = scheduleDate;
++	state->record = SendTracker::Instance().create(
++		session,
++		peer->id,
++		kind,
++		scheduled,
++		scheduleDate);
++	state->done = std::move(done);
++	const auto finish = [=](const QString &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		if (failError.isEmpty()) {
++			SendTracker::Instance().markConfirmed(state->record);
++			SendTracker::Instance().refresh(state->record);
++			auto result = QJsonObject();
++			result.insert(u"chat_id"_q, state->chatId);
++			result.insert(u"sent"_q, true);
++			result.insert(u"kind"_q, state->kind);
++			if (state->record) {
++				result.insert(u"send_id"_q, state->record->id);
++				if (state->record->itemId) {
++					result.insert(
++						u"message_id"_q,
++						double(state->record->itemId.msg.bare));
++				}
++			}
++			if (state->scheduled) {
++				result.insert(u"scheduled"_q, true);
++				result.insert(
++					u"schedule_date"_q,
++					state->scheduleDate);
++			}
++			state->done(Ok(result));
++		} else {
++			SendTracker::Instance().markFailed(
++				state->record,
++				failError);
++			state->done(Error(u"Send failed: "_q + failError));
++		}
++	};
++	if (!scheduled) {
++		const auto record = state->record;
++		session->data().newItemAdded()
++			| rpl::filter([=](not_null<HistoryItem*> item) {
++				return !record->itemId
++					&& item->isLocal()
++					&& item->history()->peer->id == peer->id;
++			})
++			| rpl::on_next([=](not_null<HistoryItem*> item) {
++				SendTracker::Instance().setItem(
++					record,
++					item->fullId());
++			}, state->lifetime);
++	}
++	auto starsPaid = 0;
++	auto sendFlags = Api::PrepareSendMedia(
++		not_null<Main::Session*>(session),
++		action,
++		starsPaid);
++	if (!sentEntities.v.isEmpty()) {
++		sendFlags |= MTPmessages_SendMedia::Flag::f_entities;
++	}
++	auto media = MTPInputMedia();
++	if (kind == u"document"_q) {
++		using DocFlag = MTPDinputMediaDocumentExternal::Flag;
++		const auto flags = (spoiler ? DocFlag::f_spoiler : DocFlag())
++			| (ttlSeconds > 0 ? DocFlag::f_ttl_seconds : DocFlag());
++		media = MTP_inputMediaDocumentExternal(
++			MTP_flags(flags),
++			MTP_string(url),
++			MTP_int(ttlSeconds),
++			MTPInputPhoto(),
++			MTPint());
++	} else {
++		using PhotoFlag = MTPDinputMediaPhotoExternal::Flag;
++		const auto flags = (spoiler ? PhotoFlag::f_spoiler : PhotoFlag())
++			| (ttlSeconds > 0 ? PhotoFlag::f_ttl_seconds : PhotoFlag());
++		media = MTP_inputMediaPhotoExternal(
++			MTP_flags(flags),
++			MTP_string(url),
++			MTP_int(ttlSeconds));
++	}
++	const auto randomId = base::RandomValue<uint64>();
++	session->data().histories().sendPreparedMessage(
++		history,
++		action.replyTo,
++		randomId,
++		Data::Histories::PrepareMessage<MTPmessages_SendMedia>(
++			MTP_flags(sendFlags),
++			peer->input(),
++			Data::Histories::ReplyToPlaceholder(),
++			media,
++			MTP_string(left.text),
++			MTP_long(randomId),
++			MTPReplyMarkup(),
++			sentEntities,
++			MTP_int(action.options.scheduled),
++			MTP_int(action.options.scheduleRepeatPeriod),
++			(action.options.sendAs
++				? action.options.sendAs->input()
++				: MTP_inputPeerEmpty()),
++			Data::ShortcutIdToMTP(
++				not_null<Main::Session*>(session),
++				action.options.shortcutId),
++			MTP_long(action.options.effectId),
++			MTP_long(starsPaid),
++			Api::SuggestToMTP(action.options.suggest)),
++		[=](const MTPUpdates &, const MTP::Response &) {
++			finish(QString());
++		},
++		[=](const MTP::Error &failError, const MTP::Response &) {
++			finish(failError.type());
++		});
++	QTimer::singleShot(kSendTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		SendTracker::Instance().markQueued(state->record);
++		SendTracker::Instance().refresh(state->record);
++		auto result = QJsonObject();
++		result.insert(u"chat_id"_q, state->chatId);
++		result.insert(u"sent"_q, false);
++		result.insert(u"queued"_q, true);
++		result.insert(u"confirmed"_q, false);
++		result.insert(u"kind"_q, state->kind);
++		if (state->record) {
++			result.insert(u"send_id"_q, state->record->id);
++			if (state->record->itemId) {
++				result.insert(
++					u"message_id"_q,
++					double(state->record->itemId.msg.bare));
++			}
++		}
++		if (state->scheduled) {
++			result.insert(u"scheduled"_q, true);
++			result.insert(u"schedule_date"_q, state->scheduleDate);
++		}
++		state->done(Ok(result));
++	});
++}
++
++void RunSendLiveLocationCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	if (!args.value(u"latitude"_q).isDouble()
++		|| !args.value(u"longitude"_q).isDouble()) {
++		done(Error(u"latitude and longitude are required numbers."_q));
++		return;
++	}
++	auto latitude = 0.0;
++	auto longitude = 0.0;
++	if (!ParseNumber(args, u"latitude"_q, 0, -90, 90, &latitude, &error)
++		|| !ParseNumber(
++			args,
++			u"longitude"_q,
++			0,
++			-180,
++			180,
++			&longitude,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto period = 900;
++	if (!ParseInt(
++			args,
++			u"period"_q,
++			period,
++			60,
++			86400,
++			&period,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto heading = 0;
++	const auto headingValue = args.value(u"heading"_q);
++	const auto hasHeading = !headingValue.isUndefined()
++		&& !headingValue.isNull();
++	if (hasHeading
++		&& !ParseInt(
++			args,
++			u"heading"_q,
++			0,
++			0,
++			359,
++			&heading,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto radius = 0;
++	const auto radiusValue = args.value(u"proximity_notification_radius"_q);
++	const auto hasRadius = !radiusValue.isUndefined()
++		&& !radiusValue.isNull();
++	if (hasRadius
++		&& !ParseInt(
++			args,
++			u"proximity_notification_radius"_q,
++			0,
++			0,
++			100000,
++			&radius,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto replyToId = 0;
++	if (!ParseInt(
++			args,
++			u"reply_to_id"_q,
++			0,
++			0,
++			0x7FFFFFFF,
++			&replyToId,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	const auto history = session->data().history(peer);
++	auto action = Api::SendAction(history);
++	if (replyToId > 0) {
++		action.replyTo = FullReplyTo{
++			.messageId = FullMsgId(peer->id, MsgId(replyToId)),
++		};
++	}
++	auto scheduled = false;
++	auto scheduleDate = 0;
++	if (!ParseSendOptions(
++			args,
++			&action,
++			&scheduled,
++			&scheduleDate,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	struct LiveLocationState {
++		QString chatId;
++		int period = 0;
++		bool hasHeading = false;
++		int heading = 0;
++		bool hasRadius = false;
++		int radius = 0;
++		bool scheduled = false;
++		int scheduleDate = 0;
++		std::shared_ptr<SendRecord> record;
++		Callback done;
++		bool finished = false;
++		rpl::lifetime lifetime;
++	};
++	const auto state = std::make_shared<LiveLocationState>();
++	state->chatId = QString::number(peer->id.value);
++	state->period = period;
++	state->hasHeading = hasHeading;
++	state->heading = heading;
++	state->hasRadius = hasRadius;
++	state->radius = radius;
++	state->scheduled = scheduled;
++	state->scheduleDate = scheduleDate;
++	state->record = SendTracker::Instance().create(
++		session,
++		peer->id,
++		u"geo_live"_q,
++		scheduled,
++		scheduleDate);
++	state->done = std::move(done);
++	const auto finish = [=](const QString &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		if (failError.isEmpty()) {
++			SendTracker::Instance().markConfirmed(state->record);
++			SendTracker::Instance().refresh(state->record);
++			auto result = QJsonObject();
++			result.insert(u"chat_id"_q, state->chatId);
++			result.insert(u"sent"_q, true);
++			result.insert(u"kind"_q, u"geo_live"_q);
++			result.insert(u"period"_q, state->period);
++			if (state->hasHeading) {
++				result.insert(u"heading"_q, state->heading);
++			}
++			if (state->hasRadius) {
++				result.insert(
++					u"proximity_notification_radius"_q,
++					state->radius);
++			}
++			if (state->record) {
++				result.insert(u"send_id"_q, state->record->id);
++				if (state->record->itemId) {
++					result.insert(
++						u"message_id"_q,
++						double(state->record->itemId.msg.bare));
++				}
++			}
++			if (state->scheduled) {
++				result.insert(u"scheduled"_q, true);
++				result.insert(
++					u"schedule_date"_q,
++					state->scheduleDate);
++			}
++			state->done(Ok(result));
++		} else {
++			SendTracker::Instance().markFailed(
++				state->record,
++				failError);
++			state->done(Error(u"Send failed: "_q + failError));
++		}
++	};
++	if (!scheduled) {
++		const auto record = state->record;
++		session->data().newItemAdded()
++			| rpl::filter([=](not_null<HistoryItem*> item) {
++				return !record->itemId
++					&& item->isLocal()
++					&& item->history()->peer->id == peer->id;
++			})
++			| rpl::on_next([=](not_null<HistoryItem*> item) {
++				SendTracker::Instance().setItem(
++					record,
++					item->fullId());
++			}, state->lifetime);
++	}
++	auto starsPaid = 0;
++	auto sendFlags = Api::PrepareSendMedia(
++		not_null<Main::Session*>(session),
++		action,
++		starsPaid);
++	using GeoFlag = MTPDinputMediaGeoLive::Flag;
++	const auto geoFlags = (hasHeading ? GeoFlag::f_heading : GeoFlag())
++		| GeoFlag::f_period
++		| (hasRadius
++			? GeoFlag::f_proximity_notification_radius
++			: GeoFlag());
++	const auto randomId = base::RandomValue<uint64>();
++	session->data().histories().sendPreparedMessage(
++		history,
++		action.replyTo,
++		randomId,
++		Data::Histories::PrepareMessage<MTPmessages_SendMedia>(
++			MTP_flags(sendFlags),
++			peer->input(),
++			Data::Histories::ReplyToPlaceholder(),
++			MTP_inputMediaGeoLive(
++				MTP_flags(geoFlags),
++				MTP_inputGeoPoint(
++					MTP_flags(0),
++					MTP_double(latitude),
++					MTP_double(longitude),
++					MTPint()),
++				MTP_int(heading),
++				MTP_int(period),
++				MTP_int(radius)),
++			MTP_string(),
++			MTP_long(randomId),
++			MTPReplyMarkup(),
++			MTP_vector<MTPMessageEntity>(),
++			MTP_int(action.options.scheduled),
++			MTP_int(action.options.scheduleRepeatPeriod),
++			(action.options.sendAs
++				? action.options.sendAs->input()
++				: MTP_inputPeerEmpty()),
++			Data::ShortcutIdToMTP(
++				not_null<Main::Session*>(session),
++				action.options.shortcutId),
++			MTP_long(action.options.effectId),
++			MTP_long(starsPaid),
++			Api::SuggestToMTP(action.options.suggest)),
++		[=](const MTPUpdates &, const MTP::Response &) {
++			finish(QString());
++		},
++		[=](const MTP::Error &failError, const MTP::Response &) {
++			finish(failError.type());
++		});
++	QTimer::singleShot(kSendTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		SendTracker::Instance().markQueued(state->record);
++		SendTracker::Instance().refresh(state->record);
++		auto result = QJsonObject();
++		result.insert(u"chat_id"_q, state->chatId);
++		result.insert(u"sent"_q, false);
++		result.insert(u"queued"_q, true);
++		result.insert(u"confirmed"_q, false);
++		result.insert(u"kind"_q, u"geo_live"_q);
++		result.insert(u"period"_q, state->period);
++		if (state->record) {
++			result.insert(u"send_id"_q, state->record->id);
++			if (state->record->itemId) {
++				result.insert(
++					u"message_id"_q,
++					double(state->record->itemId.msg.bare));
++			}
++		}
++		if (state->scheduled) {
++			result.insert(u"scheduled"_q, true);
++			result.insert(u"schedule_date"_q, state->scheduleDate);
++		}
++		state->done(Ok(result));
++	});
++}
++
++void RunStopLiveLocationCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	auto messageId = 0;
++	if (!ParseInt(
++			args,
++			u"message_id"_q,
++			0,
++			1,
++			0x7FFFFFFF,
++			&messageId,
++			&error)
++		|| messageId <= 0) {
++		if (error.isEmpty()) {
++			error = u"message_id must be an integer in range 1..2147483647"_q;
++		}
++		done(Error(error));
++		return;
++	}
++	auto geoPoint = MTPInputGeoPoint(MTP_inputGeoPointEmpty());
++	const auto latValue = args.value(u"latitude"_q);
++	const auto lonValue = args.value(u"longitude"_q);
++	const auto hasLat = !latValue.isUndefined() && !latValue.isNull();
++	const auto hasLon = !lonValue.isUndefined() && !lonValue.isNull();
++	if (hasLat || hasLon) {
++		if (!latValue.isDouble() || !lonValue.isDouble()) {
++			done(Error(u"latitude and longitude must be provided together as numbers."_q));
++			return;
++		}
++		auto latitude = 0.0;
++		auto longitude = 0.0;
++		if (!ParseNumber(args, u"latitude"_q, 0, -90, 90, &latitude, &error)
++			|| !ParseNumber(
++				args,
++				u"longitude"_q,
++				0,
++				-180,
++				180,
++				&longitude,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		geoPoint = MTP_inputGeoPoint(
++			MTP_flags(0),
++			MTP_double(latitude),
++			MTP_double(longitude),
++			MTPint());
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	struct StopLocationState {
++		Callback done;
++		QString chatId;
++		int messageId = 0;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<StopLocationState>();
++	state->done = std::move(done);
++	state->chatId = QString::number(peer->id.value);
++	state->messageId = messageId;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Stopping live location timed out."_q));
++	});
++	using MediaFlag = MTPDinputMediaGeoLive::Flag;
++	session->api().request(MTPmessages_EditMessage(
++		MTP_flags(MTPmessages_EditMessage::Flag::f_media),
++		peer->input(),
++		MTP_int(messageId),
++		MTPstring(),
++		MTP_inputMediaGeoLive(
++			MTP_flags(MediaFlag::f_stopped),
++			geoPoint,
++			MTPint(),
++			MTPint(),
++			MTPint()),
++		MTPReplyMarkup(),
++		MTPVector<MTPMessageEntity>(),
++		MTP_int(0),
++		MTP_int(0),
++		MTPint(),
++		MTPInputRichMessage()
++	)).done([=](const MTPUpdates &) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = QJsonObject();
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"message_id"_q, state->messageId);
++		response.insert(u"stopped"_q, true);
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Stop live location failed: "_q + failError.type()));
++	}).send();
++}
++
+ void RunSendStoryToChatCommand(
+ 		const QJsonObject &args,
+ 		Callback done) {
+@@ -20783,6 +21908,27 @@ void RunSendStoryToChatCommand(
+ 	});
+ }
+ 
++void RunExtraVariantCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	if (name == u"transcribe_voice"_q) {
++		RunTranscribeVoiceCommand(args, std::move(done));
++	} else if (name == u"get_admined_public_channels"_q) {
++		RunGetAdminedPublicChannelsCommand(args, std::move(done));
++	} else if (name == u"report_messages"_q) {
++		RunReportMessagesCommand(args, std::move(done));
++	} else if (name == u"report_spam"_q) {
++		RunReportSpamCommand(args, std::move(done));
++	} else if (name == u"send_external_media"_q) {
++		RunSendExternalMediaCommand(args, std::move(done));
++	} else if (name == u"send_live_location"_q) {
++		RunSendLiveLocationCommand(args, std::move(done));
++	} else if (name == u"stop_live_location"_q) {
++		RunStopLiveLocationCommand(args, std::move(done));
++	}
++}
++
+ void RunLookupAndRepliesCommand(
+ 		const QString &name,
+ 		const QJsonObject &args,
+@@ -20838,6 +21984,16 @@ void ExecuteExtendedCommands(
+ 		RunLookupAndRepliesCommand(name, args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"transcribe_voice"_q
++		|| name == u"get_admined_public_channels"_q
++		|| name == u"report_messages"_q
++		|| name == u"report_spam"_q
++		|| name == u"send_external_media"_q
++		|| name == u"send_live_location"_q
++		|| name == u"stop_live_location"_q) {
++		RunExtraVariantCommand(name, args, std::move(done));
++		return;
++	}
+ 	if (name == u"get_password_state"_q
+ 		|| name == u"set_cloud_password"_q
+ 		|| name == u"remove_cloud_password"_q
+-- 
+2.54.0.windows.1
+

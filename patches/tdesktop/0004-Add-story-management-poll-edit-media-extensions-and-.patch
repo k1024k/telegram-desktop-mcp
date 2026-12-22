@@ -1,0 +1,1288 @@
+From 64088899397b1226b0ec9b0c1da91b739f977645 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Mon, 21 Dec 2026 19:55:18 +0800
+Subject: [PATCH 04/30] Add story management, poll/edit media extensions and
+ worker-thread control server
+
+---
+ Telegram/SourceFiles/control/control_api.cpp  | 710 +++++++++++++++++-
+ .../SourceFiles/control/control_server.cpp    | 277 ++++---
+ 2 files changed, 853 insertions(+), 134 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index f6d68b0566..d4536f3d10 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -84,6 +84,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "history/history.h"
+ #include "history/history_item.h"
+ #include "history/history_item_helpers.h"
++#include "history/view/history_view_element.h"
+ #include "main/main_account.h"
+ #include "main/main_app_config.h"
+ #include "main/main_domain.h"
+@@ -418,11 +419,26 @@ struct CollectedMessages {
+ 	auto start = MsgId();
+ 	if (beforeId > 0) {
+ 		start = MsgId(beforeId.bare - 1);
+-	} else if (const auto last = history->lastServerMessage()) {
+-		start = last->id;
+-	} else if (const auto last = history->lastMessage();
+-		last && IsServerMsgId(last->id)) {
+-		start = last->id;
++	} else {
++		auto best = MsgId();
++		const auto consider = [&](HistoryItem *item) {
++			if (item && item->isRegular() && item->id > best) {
++				best = item->id;
++			}
++		};
++		consider(history->lastServerMessage());
++		consider(history->lastMessage());
++		for (const auto &block : history->blocks) {
++			if (!block) {
++				continue;
++			}
++			for (const auto &view : block->messages) {
++				if (view) {
++					consider(view->data().get());
++				}
++			}
++		}
++		start = best;
+ 	}
+ 	auto scanned = 0;
+ 	for (auto current = start.bare;
+@@ -9142,6 +9158,31 @@ void RunEditMediaCommand(
+ 		done(Error(error));
+ 		return;
+ 	}
++	const auto fileValue = args.value(u"file_path"_q);
++	const auto photoValue = args.value(u"photo_id"_q);
++	const auto documentValue = args.value(u"document_id"_q);
++	const auto mediaMessageValue = args.value(u"media_message_id"_q);
++	const auto hasFile = !fileValue.isUndefined() && !fileValue.isNull();
++	const auto hasPhoto = !photoValue.isUndefined() && !photoValue.isNull();
++	const auto hasDocument = !documentValue.isUndefined()
++		&& !documentValue.isNull();
++	const auto hasMediaMessage = !mediaMessageValue.isUndefined()
++		&& !mediaMessageValue.isNull();
++	const auto selectedCount = int(hasFile)
++		+ int(hasPhoto)
++		+ int(hasDocument)
++		+ int(hasMediaMessage);
++	if (selectedCount == 0) {
++		done(Error(
++			u"Either file_path, photo_id, document_id or "
++			u"media_message_id is required."_q));
++		return;
++	} else if (selectedCount > 1) {
++		done(Error(
++			u"Provide only one of file_path, photo_id, document_id or "
++			u"media_message_id."_q));
++		return;
++	}
+ 	const auto peer = FindPeer(session, chatValue.toString());
+ 	if (!peer) {
+ 		done(Error(
+@@ -9157,16 +9198,15 @@ void RunEditMediaCommand(
+ 		return;
+ 	}
+ 	if (item->isService() || !item->media()) {
+-		done(Error(
+-			u"Message has no editable media."_q));
+-		return;
+-	}
+-	auto path = QString();
+-	if (!ParseLocalFile(args, &path, &error)) {
+-		done(Error(error));
++		done(Error(u"Message has no editable media."_q));
+ 		return;
+ 	}
+-	auto caption = TextWithTags();
++	auto captionText = item->originalText();
++	auto captionTags = TextWithTags{
++		.text = captionText.text,
++		.tags = TextUtilities::ConvertEntitiesToTextTags(
++			captionText.entities),
++	};
+ 	const auto captionValue = args.value(u"caption"_q);
+ 	if (!captionValue.isUndefined() && !captionValue.isNull()) {
+ 		auto plain = QString();
+@@ -9175,16 +9215,13 @@ void RunEditMediaCommand(
+ 			done(Error(error));
+ 			return;
+ 		}
+-		caption = TextWithTags{
++		captionTags = TextWithTags{
+ 			.text = plain,
+-			.tags = std::move(tags),
++			.tags = tags,
+ 		};
+-	} else {
+-		const auto original = item->originalText();
+-		caption = TextWithTags{
+-			.text = original.text,
+-			.tags = TextUtilities::ConvertEntitiesToTextTags(
+-				original.entities),
++		captionText = TextWithEntities{
++			.text = plain,
++			.entities = TextUtilities::ConvertTextTagsToEntities(tags),
+ 		};
+ 	}
+ 	auto spoiler = false;
+@@ -9192,6 +9229,173 @@ void RunEditMediaCommand(
+ 		done(Error(error));
+ 		return;
+ 	}
++	const auto chatId = QString::number(peer->id.value);
++	const auto documentKind = [](DocumentData *document) -> QString {
++		if (document->isVideoMessage()) {
++			return u"video_note"_q;
++		} else if (document->isAnimation() || document->isGifv()) {
++			return u"animation"_q;
++		} else if (document->isVideoFile()) {
++			return u"video"_q;
++		} else if (document->isAudioFile()) {
++			return u"audio"_q;
++		} else if (document->sticker()) {
++			return u"sticker"_q;
++		}
++		return u"document"_q;
++	};
++	if (hasPhoto || hasDocument || hasMediaMessage) {
++		auto photo = (PhotoData*)nullptr;
++		auto document = (DocumentData*)nullptr;
++		if (hasPhoto) {
++			auto id = uint64(0);
++			if (!ParseUint64Arg(args, u"photo_id"_q, &id, &error)) {
++				done(Error(error));
++				return;
++			}
++			const auto found = session->data().photo(PhotoId(id));
++			if (found->isNull()) {
++				done(Error(
++					u"Photo not found in local cache: "_q
++					+ QString::number(id)));
++				return;
++			}
++			photo = found.get();
++		} else if (hasDocument) {
++			auto id = uint64(0);
++			if (!ParseUint64Arg(args, u"document_id"_q, &id, &error)) {
++				done(Error(error));
++				return;
++			}
++			const auto found = session->data().document(DocumentId(id));
++			if (found->isNull()) {
++				done(Error(
++					u"Document not found in local cache: "_q
++					+ QString::number(id)));
++				return;
++			}
++			document = found.get();
++		} else {
++			auto mediaMessageId = 0;
++			if (!ParseInt(
++					args,
++					u"media_message_id"_q,
++					0,
++					1,
++					0x7FFFFFFF,
++					&mediaMessageId,
++					&error)) {
++				done(Error(error));
++				return;
++			}
++			auto sourcePeer = peer;
++			const auto mediaChatValue = args.value(u"media_chat"_q);
++			if (!mediaChatValue.isUndefined() && !mediaChatValue.isNull()) {
++				if (!mediaChatValue.isString()
++					|| mediaChatValue.toString().trimmed().isEmpty()) {
++					done(Error(
++						u"media_chat must be a non-empty string."_q));
++					return;
++				}
++				sourcePeer = FindPeer(
++					session,
++					mediaChatValue.toString());
++				if (!sourcePeer) {
++					done(Error(
++						u"Chat not found in the loaded chat list: "_q
++						+ mediaChatValue.toString()));
++					return;
++				}
++			}
++			const auto sourceItem = FindMessage(
++				session,
++				sourcePeer,
++				mediaMessageId);
++			if (!sourceItem) {
++				done(Error(
++					u"Message not found in local cache: "_q
++					+ QString::number(mediaMessageId)));
++				return;
++			}
++			const auto media = sourceItem->media();
++			photo = media ? media->photo() : nullptr;
++			document = media ? media->document() : nullptr;
++			if (!photo && !document) {
++				done(Error(
++					u"Source message has no photo or document media."_q));
++				return;
++			}
++		}
++		auto media = MTPInputMedia();
++		auto mediaKind = QString();
++		if (photo) {
++			media = MTP_inputMediaPhoto(
++				MTP_flags(0),
++				photo->mtpInput(),
++				MTP_int(0),
++				MTPInputDocument());
++			mediaKind = u"photo"_q;
++		} else {
++			media = MTP_inputMediaDocument(
++				MTP_flags(0),
++				document->mtpInput(),
++				MTPInputPhoto(),
++				MTP_int(0),
++				MTP_int(0),
++				MTPstring());
++			mediaKind = documentKind(document);
++		}
++		struct EditExistingMediaState {
++			Callback done;
++			bool finished = false;
++			QString chatId;
++			QString mediaKind;
++			int messageId = 0;
++		};
++		const auto state = std::make_shared<EditExistingMediaState>();
++		state->done = std::move(done);
++		state->chatId = chatId;
++		state->mediaKind = mediaKind;
++		state->messageId = messageId;
++		const auto finishError = [=](const QString &message) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(message));
++		};
++		Api::EditAlbumMedia(
++			not_null<HistoryItem*>(item),
++			&captionText,
++			Api::SendOptions(),
++			media,
++			[=] {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				auto response = QJsonObject();
++				response.insert(u"edited"_q, true);
++				response.insert(u"kind"_q, u"media"_q);
++				response.insert(u"media_type"_q, state->mediaKind);
++				response.insert(u"chat_id"_q, state->chatId);
++				response.insert(u"message_id"_q, state->messageId);
++				state->done(Ok(response));
++			},
++			[=](const QString &failError) {
++				finishError(
++					u"Edit media failed: "_q + failError);
++			});
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishError(u"Edit media timed out."_q);
++		});
++		return;
++	}
++	auto path = QString();
++	if (!ParseLocalFile(args, &path, &error)) {
++		done(Error(error));
++		return;
++	}
+ 	auto info = FileLoadTask::ReadMediaInformation(
+ 		path,
+ 		QByteArray(),
+@@ -9233,7 +9437,6 @@ void RunEditMediaCommand(
+ 	auto action = Api::SendAction(history);
+ 	action.replaceMediaOf = MsgId(messageId);
+ 	const auto before = MediaSignature(item);
+-	const auto chatId = QString::number(peer->id.value);
+ 	const auto peerId = peer->id;
+ 	struct EditMediaState {
+ 		base::weak_ptr<Main::Session> session;
+@@ -9274,7 +9477,7 @@ void RunEditMediaCommand(
+ 	session->api().editMedia(
+ 		std::move(list),
+ 		mediaType,
+-		std::move(caption),
++		std::move(captionTags),
+ 		action);
+ 	state->timer = new QTimer(&Core::App());
+ 	state->timer->setInterval(150);
+@@ -9316,9 +9519,7 @@ void RunEditMediaCommand(
+ 				response.insert(u"kind"_q, u"media"_q);
+ 				response.insert(u"media_type"_q, state->mediaKind);
+ 				response.insert(u"chat_id"_q, state->chatId);
+-				response.insert(
+-					u"message_id"_q,
+-					state->messageId);
++				response.insert(u"message_id"_q, state->messageId);
+ 				state->done(Ok(response));
+ 				return;
+ 			}
+@@ -9344,6 +9545,383 @@ void RunEditMediaCommand(
+ 		finishError(u"Edit media timed out."_q);
+ 	});
+ }
++void RunStoryManageCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto peer = static_cast<PeerData*>(session->user());
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isUndefined() && !chatValue.isNull()) {
++		if (!chatValue.isString()
++			|| chatValue.toString().trimmed().isEmpty()) {
++			done(Error(u"chat must be a non-empty string."_q));
++			return;
++		}
++		const auto found = FindPeer(session, chatValue.toString());
++		if (!found) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		peer = found;
++	}
++	if (name == u"list_my_stories"_q) {
++		auto fetch = true;
++		if (!ParseBool(args, u"fetch"_q, true, &fetch, &error)) {
++			done(Error(error));
++			return;
++		}
++		const auto build = [=]() -> QJsonObject {
++			auto &stories = session->data().stories();
++			auto items = QJsonArray();
++			if (const auto source = stories.source(peer->id)) {
++				for (const auto &entry : source->ids) {
++					const auto maybe = stories.lookup({
++						peer->id,
++						entry.id,
++					});
++					if (maybe) {
++						items.append(SerializeStory(
++							peer,
++							(*maybe).get()));
++					} else {
++						auto object = QJsonObject();
++						object.insert(
++							u"chat_id"_q,
++							QString::number(peer->id.value));
++						object.insert(
++							u"story_id"_q,
++							int(entry.id));
++						object.insert(
++							u"date"_q,
++							int(entry.date));
++						object.insert(
++							u"expires"_q,
++							int(entry.expires));
++						object.insert(
++							u"video_stream"_q,
++							entry.videoStream);
++						items.append(object);
++					}
++				}
++			}
++			auto result = QJsonObject();
++			result.insert(
++				u"chat_id"_q,
++				QString::number(peer->id.value));
++			result.insert(u"title"_q, peer->name());
++			result.insert(u"stories"_q, items);
++			result.insert(u"count"_q, int(items.size()));
++			result.insert(
++				u"sources_known"_q,
++				stories.sourcesKnown(
++					Data::StorySourcesList::NotHidden));
++			return result;
++		};
++		if (!fetch
++			|| session->data().stories().sourcesKnown(
++				Data::StorySourcesList::NotHidden)) {
++			done(Ok(build()));
++			return;
++		}
++		struct StoriesListState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			Fn<QJsonObject()> build;
++			bool finished = false;
++			rpl::lifetime lifetime;
++		};
++		const auto state = std::make_shared<StoriesListState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->build = build;
++		const auto finish = [=]() {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->lifetime.destroy();
++			if (!state->session.get()) {
++				state->done(Error(
++					u"Session was closed while loading stories."_q));
++				return;
++			}
++			state->done(Ok(state->build()));
++		};
++		session->data().stories().sourcesChanged(
++			Data::StorySourcesList::NotHidden)
++			| rpl::on_next([=] {
++				const auto strong = state->session.get();
++				if (strong
++					&& strong->data().stories().sourcesKnown(
++						Data::StorySourcesList::NotHidden)) {
++					finish();
++				}
++			}, state->lifetime);
++		session->data().stories().loadMore(
++			Data::StorySourcesList::NotHidden);
++		QTimer::singleShot(kFetchTimeoutMs, &Core::App(), finish);
++		return;
++	}
++	if (name == u"delete_story"_q) {
++		auto ids = QVector<MTPint>();
++		auto requested = std::vector<int>();
++		const auto idValue = args.value(u"story_id"_q);
++		const auto idsValue = args.value(u"story_ids"_q);
++		if (!idValue.isUndefined() && !idValue.isNull()) {
++			auto storyId = 0;
++			if (!ParseInt(
++					args,
++					u"story_id"_q,
++					0,
++					1,
++					0x7FFFFFFF,
++					&storyId,
++					&error)) {
++				done(Error(error));
++				return;
++			}
++			ids.push_back(MTP_int(storyId));
++			requested.push_back(storyId);
++		} else if (idsValue.isArray()) {
++			const auto array = idsValue.toArray();
++			if (array.isEmpty() || array.size() > 100) {
++				done(Error(
++					u"story_ids must contain between 1 and 100 ids."_q));
++				return;
++			}
++			for (auto i = 0; i != array.size(); ++i) {
++				const auto value = array[i];
++				if (!value.isDouble()
++					|| double(int(value.toDouble())) != value.toDouble()
++					|| value.toDouble() < 1
++					|| value.toDouble() > 0x7FFFFFFF) {
++					done(Error(
++						u"story_ids["_q + QString::number(i)
++						+ u"] must be an integer in range "
++						u"1..2147483647."_q));
++					return;
++				}
++				const auto storyId = int(value.toDouble());
++				ids.push_back(MTP_int(storyId));
++				requested.push_back(storyId);
++			}
++		} else {
++			done(Error(u"story_id or story_ids is required."_q));
++			return;
++		}
++		struct DeleteStoryState {
++			base::weak_ptr<Main::Session> session;
++			PeerId peerId = 0;
++			Callback done;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<DeleteStoryState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->peerId = peer->id;
++		state->done = std::move(done);
++		const auto finishError = [=](const QString &message) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(message));
++		};
++		const auto chatId = QString::number(peer->id.value);
++		session->api().request(MTPstories_DeleteStories(
++			peer->input(),
++			MTP_vector<MTPint>(ids)
++		)).done([=](const MTPVector<MTPint> &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			const auto peerData = strong->data().peer(state->peerId).get();
++			auto deleted = QJsonArray();
++			for (const auto &id : result.v) {
++				deleted.append(int(id.v));
++			}
++			const auto respond = [=] {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				auto response = QJsonObject();
++				response.insert(u"deleted"_q, true);
++				response.insert(u"chat_id"_q, chatId);
++				response.insert(u"story_ids"_q, deleted);
++				response.insert(u"count"_q, int(deleted.size()));
++				state->done(Ok(response));
++			};
++			if (peerData) {
++				strong->data().stories().apply(
++					not_null<PeerData*>(peerData),
++					nullptr);
++				strong->data().stories().requestPeerStories(
++					not_null<PeerData*>(peerData),
++					respond);
++			} else {
++				respond();
++			}
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Delete story failed: "_q + failError.type());
++		}).send();
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishError(u"Deleting story timed out."_q);
++		});
++		return;
++	}
++	// edit_story
++	const auto storyIdValue = args.value(u"story_id"_q);
++	if (storyIdValue.isUndefined() || storyIdValue.isNull()) {
++		done(Error(u"story_id is required."_q));
++		return;
++	}
++	auto storyId = 0;
++	if (!ParseInt(
++			args,
++			u"story_id"_q,
++			0,
++			1,
++			0x7FFFFFFF,
++			&storyId,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto captionValue = args.value(u"caption"_q);
++	const auto hasCaption = !captionValue.isUndefined()
++		&& !captionValue.isNull();
++	auto caption = QString();
++	auto tags = TextWithTags::Tags();
++	if (hasCaption
++		&& !ParseExtraSendCaption(args, &caption, &tags, &error)) {
++		done(Error(error));
++		return;
++	}
++	const auto privacyValue = args.value(u"privacy"_q);
++	const auto hasPrivacy = !privacyValue.isUndefined()
++		&& !privacyValue.isNull();
++	auto privacyOption = Api::UserPrivacy::Option::Everyone;
++	if (hasPrivacy) {
++		if (!privacyValue.isString()) {
++			done(Error(u"privacy must be a string."_q));
++			return;
++		}
++		const auto privacy = privacyValue.toString().trimmed().toLower();
++		if (privacy == u"everyone"_q) {
++			privacyOption = Api::UserPrivacy::Option::Everyone;
++		} else if (privacy == u"contacts"_q) {
++			privacyOption = Api::UserPrivacy::Option::Contacts;
++		} else if (privacy == u"close_friends"_q
++			|| privacy == u"closefriends"_q) {
++			privacyOption = Api::UserPrivacy::Option::CloseFriends;
++		} else {
++			done(Error(
++				u"privacy must be one of: everyone, contacts, "
++				u"close_friends."_q));
++			return;
++		}
++	}
++	if (!hasCaption && !hasPrivacy) {
++		done(Error(u"Provide at least one of caption or privacy."_q));
++		return;
++	}
++	using Flag = MTPstories_EditStory::Flag;
++	const auto flags = (hasCaption ? Flag::f_caption : Flag(0))
++		| (hasPrivacy ? Flag::f_privacy_rules : Flag(0));
++	auto entities = hasCaption
++		? Api::EntitiesToMTP(
++			not_null<Main::Session*>(session),
++			TextUtilities::ConvertTextTagsToEntities(tags),
++			Api::ConvertOption::SkipLocal)
++		: MTP_vector<MTPMessageEntity>();
++	auto rules = QVector<MTPInputPrivacyRule>();
++	if (hasPrivacy) {
++		rules = Api::StoryPrivacyToInput(
++			not_null<Main::Session*>(session),
++			Api::UserPrivacy::Rule{ .option = privacyOption });
++	}
++	struct EditStoryState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		bool finished = false;
++		QString chatId;
++		int storyId = 0;
++		QString privacy;
++		bool hasCaption = false;
++		QString caption;
++	};
++	const auto state = std::make_shared<EditStoryState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->chatId = QString::number(peer->id.value);
++	state->storyId = storyId;
++	state->hasCaption = hasCaption;
++	state->caption = caption;
++	if (hasPrivacy) {
++		state->privacy = privacyValue.toString().trimmed().toLower();
++	}
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	session->api().request(MTPstories_EditStory(
++		MTP_flags(flags),
++		peer->input(),
++		MTP_int(storyId),
++		MTPInputMedia(),
++		MTPVector<MTPMediaArea>(),
++		MTP_string(caption),
++		entities,
++		MTP_vector<MTPInputPrivacyRule>(rules),
++		MTP_inputDocumentEmpty()
++	)).done([=](const MTPUpdates &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		strong->api().applyUpdates(result);
++		auto response = QJsonObject();
++		response.insert(u"edited"_q, true);
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"story_id"_q, state->storyId);
++		if (state->hasCaption) {
++			response.insert(u"caption"_q, state->caption);
++		}
++		if (!state->privacy.isEmpty()) {
++			response.insert(u"privacy"_q, state->privacy);
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		finishError(
++			u"Edit story failed: "_q + failError.type());
++	}).send();
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finishError(u"Editing story timed out."_q);
++	});
++}
+ 
+ } // namespace
+ 
+@@ -9377,6 +9955,12 @@ void ExecuteExtendedCommands(
+ 		RunStoryCommand(name, args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"list_my_stories"_q
++		|| name == u"delete_story"_q
++		|| name == u"edit_story"_q) {
++		RunStoryManageCommand(name, args, std::move(done));
++		return;
++	}
+ 	if (name == u"edit_message_media"_q) {
+ 		RunEditMediaCommand(name, args, std::move(done));
+ 		return;
+@@ -25177,28 +25761,41 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			return;
+ 		}
+ 		auto photoPath = QString();
++		auto pollMediaForcePhoto = false;
+ 		const auto photoValue = args.value(u"photo"_q);
+-		if (!photoValue.isUndefined() && !photoValue.isNull()) {
+-			if (!photoValue.isString()
+-				|| photoValue.toString().trimmed().isEmpty()) {
++		const auto mediaValue = args.value(u"media"_q);
++		const auto hasPhotoArg = !photoValue.isUndefined()
++			&& !photoValue.isNull();
++		const auto hasMediaArg = !mediaValue.isUndefined()
++			&& !mediaValue.isNull();
++		if (hasPhotoArg && hasMediaArg) {
++			done(Error(u"Provide either photo or media, not both."_q));
++			return;
++		}
++		if (hasPhotoArg || hasMediaArg) {
++			const auto value = hasPhotoArg ? photoValue : mediaValue;
++			const auto label = hasPhotoArg ? u"photo"_q : u"media"_q;
++			if (!value.isString()
++				|| value.toString().trimmed().isEmpty()) {
+ 				done(Error(
+-					u"photo must be a non-empty string."_q));
++					label + u" must be a non-empty string."_q));
+ 				return;
+ 			}
+-			const auto raw = photoValue.toString().trimmed();
++			const auto raw = value.toString().trimmed();
+ 			const auto info = QFileInfo(raw);
+ 			if (!info.exists()) {
+ 				done(Error(u"File not found: "_q + raw));
+ 				return;
+ 			} else if (info.isDir()) {
+ 				done(Error(
+-					u"photo is a directory, not a file: "_q + raw));
++					label + u" is a directory, not a file: "_q + raw));
+ 				return;
+ 			} else if (info.size() <= 0) {
+ 				done(Error(u"File is empty: "_q + raw));
+ 				return;
+ 			}
+ 			photoPath = info.absoluteFilePath();
++			pollMediaForcePhoto = hasPhotoArg;
+ 		}
+ 		auto poll = std::make_shared<PollData>(
+ 			&session->data(),
+@@ -25373,12 +25970,42 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 						uploadState->error = error;
+ 					},
+ 				});
+-		auto photoFile = Ui::PreparedFile(photoPath);
+-		photoFile.type = Ui::PreparedFile::Type::Photo;
+-		photoFile.sendLargePhotos = true;
+-		uploadState->uploader->startPhotoUpload(
+-			uploadState->media,
+-			std::move(photoFile));
++		auto pollMediaFile = Ui::PreparedFile(photoPath);
++		pollMediaFile.information = FileLoadTask::ReadMediaInformation(
++			photoPath,
++			QByteArray(),
++			Core::MimeTypeForFile(QFileInfo(photoPath)).name());
++		const auto pollImage = pollMediaFile.information
++			? std::get_if<Ui::PreparedFileInformation::Image>(
++				&pollMediaFile.information->media)
++			: nullptr;
++		const auto pollVideo = pollMediaFile.information
++			? std::get_if<Ui::PreparedFileInformation::Video>(
++				&pollMediaFile.information->media)
++			: nullptr;
++		if (pollMediaForcePhoto) {
++			if (!pollImage) {
++				done(Error(u"Photo file must be an image."_q));
++				return;
++			}
++			pollMediaFile.type = Ui::PreparedFile::Type::Photo;
++			pollMediaFile.sendLargePhotos = true;
++			uploadState->uploader->startPhotoUpload(
++				uploadState->media,
++				std::move(pollMediaFile));
++		} else if (pollVideo) {
++			pollMediaFile.type = Ui::PreparedFile::Type::Video;
++			uploadState->uploader->startVideoUpload(
++				uploadState->media,
++				std::move(pollMediaFile));
++		} else {
++			pollMediaFile.type = (pollImage
++				? Ui::PreparedFile::Type::Photo
++				: Ui::PreparedFile::Type::File);
++			uploadState->uploader->startDocumentUpload(
++				uploadState->media,
++				std::move(pollMediaFile));
++		}
+ 		uploadState->timer = new QTimer(&Core::App());
+ 		uploadState->timer->setInterval(150);
+ 		QObject::connect(
+@@ -25396,12 +26023,13 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 				uploadState->timer->stop();
+ 				uploadState->timer->deleteLater();
+ 				uploadState->timer = nullptr;
+-				if (uploadState->media->media.photo) {
++				if (uploadState->media->media.photo
++					|| uploadState->media->media.document) {
+ 					poll->attachedMedia = uploadState->media->media;
+ 					createPoll();
+ 				} else {
+ 					done(Error(
+-						u"Poll photo upload failed"_q
++						u"Poll media upload failed"_q
+ 						+ (uploadState->error.isEmpty()
+ 							? QString()
+ 							: u": "_q + uploadState->error)));
+@@ -25416,7 +26044,7 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			uploadState->timer->stop();
+ 			uploadState->timer->deleteLater();
+ 			uploadState->timer = nullptr;
+-			done(Error(u"Poll photo upload timed out."_q));
++			done(Error(u"Poll media upload timed out."_q));
+ 		});
+ 	} else if (name == u"vote_poll"_q) {
+ 		auto error = QString();
+diff --git a/Telegram/SourceFiles/control/control_server.cpp b/Telegram/SourceFiles/control/control_server.cpp
+index ff82b18f8f..e14ab169c9 100644
+--- a/Telegram/SourceFiles/control/control_server.cpp
++++ b/Telegram/SourceFiles/control/control_server.cpp
+@@ -23,7 +23,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include <QtCore/QJsonObject>
+ #include <QtCore/QJsonParseError>
+ #include <QtCore/QJsonValue>
++#include <QtCore/QMetaObject>
++#include <QtCore/QObject>
+ #include <QtCore/QPointer>
++#include <QtCore/QThread>
+ #include <QtCore/QTimer>
+ #include <QtNetwork/QHostAddress>
+ #include <QtNetwork/QTcpServer>
+@@ -50,6 +53,8 @@ struct Connection {
+ 
+ struct ReplyState {
+ 	QPointer<QTcpSocket> socket;
++	QString command;
++	qint64 started = 0;
+ 	bool replied = false;
+ };
+ 
+@@ -122,9 +127,7 @@ constexpr auto kAuditRotateBytes = 5 * 1024 * 1024;
+ 
+ class AuditLog final {
+ public:
+-	static AuditLog &Instance() {
+-		static AuditLog *log = new AuditLog();
+-		return *log;
++	explicit AuditLog(QObject *context) : _context(context) {
+ 	}
+ 
+ 	void append(const QString &command, bool ok, qint64 durationMs) {
+@@ -139,8 +142,8 @@ public:
+ 			flush();
+ 		} else if (!_flushScheduled) {
+ 			_flushScheduled = true;
+-			if (const auto app = QCoreApplication::instance()) {
+-				QTimer::singleShot(kAuditFlushTimeoutMs, app, [this] {
++			if (_context) {
++				QTimer::singleShot(kAuditFlushTimeoutMs, _context, [this] {
+ 					_flushScheduled = false;
+ 					flush();
+ 				});
+@@ -178,14 +181,7 @@ public:
+ 	}
+ 
+ private:
+-	AuditLog() {
+-		if (const auto app = QCoreApplication::instance()) {
+-			QObject::connect(app, &QCoreApplication::aboutToQuit, app, [this] {
+-				flush();
+-			});
+-		}
+-	}
+-
++	QObject *_context = nullptr;
+ 	QByteArray _pending;
+ 	bool _flushScheduled = false;
+ };
+@@ -217,15 +213,19 @@ private:
+ 
+ } // namespace
+ 
+-struct Server::Private {
+-	std::unique_ptr<QTcpServer> server;
+-	QHash<QTcpSocket*, Connection> connections;
+-	QByteArray token;
+-	quint16 port = 0;
++class ControlWorker final : public QObject {
++public:
++	explicit ControlWorker(QObject *parent = nullptr);
+ 
+-	[[nodiscard]] bool start(quint16 port, const QString &token);
+-	void stop();
++	[[nodiscard]] bool startOnThread(
++		quint16 requestedPort,
++		const QString &tokenText);
++	void stopOnThread();
++	void finishCommand(
++		const std::shared_ptr<ReplyState> &state,
++		Control::Result result);
+ 
++private:
+ 	void onNewConnection();
+ 	void onReadyRead(QTcpSocket *socket);
+ 	void onDisconnected(QTcpSocket *socket);
+@@ -238,22 +238,33 @@ struct Server::Private {
+ 	void handleCommand(
+ 		QTcpSocket *socket,
+ 		const QJsonObject &request);
++
++	std::unique_ptr<QTcpServer> _server;
++	QHash<QTcpSocket*, Connection> _connections;
++	QByteArray _token;
++	quint16 _port = 0;
++	AuditLog _audit;
+ };
+ 
+-bool Server::Private::start(quint16 requestedPort, const QString &tokenText) {
+-	port = requestedPort;
+-	token = tokenText.trimmed().toUtf8();
++ControlWorker::ControlWorker(QObject *parent)
++: QObject(parent)
++, _audit(this) {
++}
++
++bool ControlWorker::startOnThread(quint16 requestedPort, const QString &tokenText) {
++	_port = requestedPort;
++	_token = tokenText.trimmed().toUtf8();
+ 	auto listenOn = [&](quint16 candidate) -> bool {
+-		server = std::make_unique<QTcpServer>();
++		_server = std::make_unique<QTcpServer>();
+ 		QObject::connect(
+-			server.get(),
++			_server.get(),
+ 			&QTcpServer::newConnection,
+-			server.get(),
++			_server.get(),
+ 			[=] { onNewConnection(); });
+-		return server->listen(QHostAddress::LocalHost, candidate);
++		return _server->listen(QHostAddress::LocalHost, candidate);
+ 	};
+ 	if (!listenOn(requestedPort)) {
+-		const auto firstError = server->errorString();
++		const auto firstError = _server->errorString();
+ 		auto actual = 0;
+ 		for (auto candidate = int(requestedPort) + 1;
+ 			candidate <= int(requestedPort) + 20 && candidate <= 65535;
+@@ -267,19 +278,19 @@ bool Server::Private::start(quint16 requestedPort, const QString &tokenText) {
+ 			LOG(("Control Server Error: Could not listen on 127.0.0.1:%1: %2"
+ 				).arg(requestedPort
+ 				).arg(firstError));
+-			server.reset();
++			_server.reset();
+ 			return false;
+ 		}
+-		port = quint16(actual);
++		_port = quint16(actual);
+ 		LOG(("Control Server Info: Port %1 is busy, using 127.0.0.1:%2 "
+-			"instead").arg(requestedPort).arg(port));
++			"instead").arg(requestedPort).arg(_port));
+ 	} else {
+-		port = server->serverPort();
++		_port = _server->serverPort();
+ 	}
+ 	const auto workingDir = cWorkingDir();
+ 	if (!workingDir.isEmpty()) {
+ 		auto info = QJsonObject();
+-		info.insert(u"port"_q, int(port));
++		info.insert(u"port"_q, int(_port));
+ 		info.insert(u"requested_port"_q, int(requestedPort));
+ 		info.insert(
+ 			u"pid"_q,
+@@ -292,38 +303,38 @@ bool Server::Private::start(quint16 requestedPort, const QString &tokenText) {
+ 		}
+ 	}
+ 	LOG(("Control Server Info: Listening on 127.0.0.1:%1, auth: %2"
+-		).arg(port
+-		).arg(token.isEmpty() ? "disabled" : "bearer token"));
+-	if (token.isEmpty()) {
++		).arg(_port
++		).arg(_token.isEmpty() ? "disabled" : "bearer token"));
++	if (_token.isEmpty()) {
+ 		LOG(("Control Server Warning: TDESKTOP_MCP_TOKEN is not set, "
+ 			"any local process can call the control channel."));
+ 	}
+ 	return true;
+ }
+ 
+-void Server::Private::stop() {
+-	AuditLog::Instance().flush();
+-	for (auto i = connections.begin(); i != connections.end(); ++i) {
++void ControlWorker::stopOnThread() {
++	_audit.flush();
++	for (auto i = _connections.begin(); i != _connections.end(); ++i) {
+ 		const auto socket = i.key();
+ 		if (socket) {
+ 			socket->disconnect();
+ 			socket->abort();
+ 		}
+ 	}
+-	connections.clear();
+-	if (server) {
+-		server->close();
+-		server.reset();
++	_connections.clear();
++	if (_server) {
++		_server->close();
++		_server.reset();
+ 	}
+ }
+ 
+-void Server::Private::onNewConnection() {
+-	while (server && server->hasPendingConnections()) {
+-		const auto socket = server->nextPendingConnection();
++void ControlWorker::onNewConnection() {
++	while (_server && _server->hasPendingConnections()) {
++		const auto socket = _server->nextPendingConnection();
+ 		if (!socket) {
+ 			continue;
+ 		}
+-		connections.insert(socket, Connection());
++		_connections.insert(socket, Connection());
+ 		QObject::connect(
+ 			socket,
+ 			&QTcpSocket::readyRead,
+@@ -337,14 +348,14 @@ void Server::Private::onNewConnection() {
+ 	}
+ }
+ 
+-void Server::Private::onDisconnected(QTcpSocket *socket) {
+-	connections.remove(socket);
++void ControlWorker::onDisconnected(QTcpSocket *socket) {
++	_connections.remove(socket);
+ 	socket->deleteLater();
+ }
+ 
+-void Server::Private::onReadyRead(QTcpSocket *socket) {
+-	const auto i = connections.find(socket);
+-	if (i == connections.end() || i->handled) {
++void ControlWorker::onReadyRead(QTcpSocket *socket) {
++	const auto i = _connections.find(socket);
++	if (i == _connections.end() || i->handled) {
+ 		socket->readAll();
+ 		return;
+ 	}
+@@ -477,13 +488,13 @@ void Server::Private::onReadyRead(QTcpSocket *socket) {
+ 	handleRequest(socket, method, target, headers, body);
+ }
+ 
+-void Server::Private::handleRequest(
++void ControlWorker::handleRequest(
+ 		QTcpSocket *socket,
+ 		const QByteArray &method,
+ 		const QByteArray &target,
+ 		const QHash<QByteArray, QByteArray> &headers,
+ 		const QByteArray &body) {
+-	if (!IsAllowedHost(headers.value("host"), port)) {
++	if (!IsAllowedHost(headers.value("host"), _port)) {
+ 		WriteHttp(
+ 			socket,
+ 			403,
+@@ -550,12 +561,12 @@ void Server::Private::handleRequest(
+ 		return;
+ 	}
+ 
+-	if (!token.isEmpty()) {
++	if (!_token.isEmpty()) {
+ 		const auto auth = headers.value("authorization");
+ 		const auto prefix = QByteArray("bearer ");
+ 		const auto valid = auth.size() > prefix.size()
+ 			&& auth.left(prefix.size()).toLower() == prefix
+-			&& auth.mid(prefix.size()).trimmed() == token;
++			&& auth.mid(prefix.size()).trimmed() == _token;
+ 		if (!valid) {
+ 			WriteHttp(
+ 				socket,
+@@ -595,7 +606,7 @@ void Server::Private::handleRequest(
+ 	handleCommand(socket, document.object());
+ }
+ 
+-void Server::Private::handleCommand(
++void ControlWorker::handleCommand(
+ 		QTcpSocket *socket,
+ 		const QJsonObject &request) {
+ 	const auto commandValue = request.value(u"command"_q);
+@@ -622,45 +633,125 @@ void Server::Private::handleCommand(
+ 
+ 	const auto state = std::make_shared<ReplyState>();
+ 	state->socket = socket;
+-	const auto started = QDateTime::currentMSecsSinceEpoch();
+-	const auto reply = [state, command, started](Control::Result result) {
++	state->command = command;
++	state->started = QDateTime::currentMSecsSinceEpoch();
++	QTimer::singleShot(kCommandTimeoutMs, this, [this, state] {
+ 		if (state->replied) {
+ 			return;
+ 		}
+-		state->replied = true;
+-		AuditLog::Instance().append(
+-			command,
+-			result.ok,
+-			qMax<qint64>(
+-				0,
+-				QDateTime::currentMSecsSinceEpoch() - started));
+-		if (!state->socket) {
+-			return;
+-		}
+-		auto response = QJsonObject();
+-		if (result.ok) {
+-			response.insert(u"ok"_q, true);
+-			response.insert(u"result"_q, result.result);
+-		} else {
+-			response.insert(u"ok"_q, false);
+-			response.insert(u"error"_q, result.error);
+-		}
+-		WriteJson(
+-			state->socket,
+-			200,
+-			QJsonDocument(response).toJson(QJsonDocument::Compact));
+-	};
+-	Control::Execute(command, args, reply);
+-
+-	QTimer::singleShot(
+-		kCommandTimeoutMs,
+-		server.get(),
+-		[reply, command] {
+-			auto timeout = Control::Result();
+-			timeout.ok = false;
+-			timeout.error = u"Command timed out: "_q + command;
+-			reply(std::move(timeout));
+-		});
++		auto timeout = Control::Result();
++		timeout.ok = false;
++		timeout.error = u"Command timed out: "_q + state->command;
++		finishCommand(state, std::move(timeout));
++	});
++	const auto weakWorker = QPointer<ControlWorker>(this);
++	QMetaObject::invokeMethod(
++		qApp,
++		[weakWorker, state, command, args]() mutable {
++			Control::Execute(
++				command,
++				args,
++				[weakWorker, state](Control::Result result) {
++					if (!weakWorker) {
++						return;
++					}
++					auto worker = weakWorker.data();
++					QMetaObject::invokeMethod(
++						worker,
++						[worker, state, result = std::move(result)]() mutable {
++							worker->finishCommand(
++								state,
++								std::move(result));
++						},
++						Qt::QueuedConnection);
++				});
++		},
++		Qt::QueuedConnection);
++}
++
++void ControlWorker::finishCommand(
++		const std::shared_ptr<ReplyState> &state,
++		Control::Result result) {
++	if (state->replied) {
++		return;
++	}
++	state->replied = true;
++	_audit.append(
++		state->command,
++		result.ok,
++		qMax<qint64>(
++			0,
++			QDateTime::currentMSecsSinceEpoch() - state->started));
++	if (!state->socket) {
++		return;
++	}
++	auto response = QJsonObject();
++	if (result.ok) {
++		response.insert(u"ok"_q, true);
++		response.insert(u"result"_q, result.result);
++	} else {
++		response.insert(u"ok"_q, false);
++		response.insert(u"error"_q, result.error);
++	}
++	WriteJson(
++		state->socket.data(),
++		200,
++		QJsonDocument(response).toJson(QJsonDocument::Compact));
++}
++
++struct Server::Private {
++	QThread thread;
++	QPointer<ControlWorker> worker;
++	bool started = false;
++
++	[[nodiscard]] bool start(quint16 port, const QString &token);
++	void stop();
++};
++
++bool Server::Private::start(quint16 port, const QString &tokenText) {
++	if (started) {
++		return true;
++	}
++	auto *object = new ControlWorker();
++	worker = object;
++	object->moveToThread(&thread);
++	QObject::connect(
++		&thread,
++		&QThread::finished,
++		object,
++		&QObject::deleteLater);
++	thread.start();
++	auto result = std::make_shared<bool>(false);
++	QMetaObject::invokeMethod(
++		object,
++		[object, port, tokenText, result] {
++			*result = object->startOnThread(port, tokenText);
++		},
++		Qt::BlockingQueuedConnection);
++	if (!*result) {
++		thread.quit();
++		thread.wait();
++		worker = nullptr;
++		return false;
++	}
++	started = true;
++	return true;
++}
++
++void Server::Private::stop() {
++	if (!started) {
++		return;
++	}
++	started = false;
++	if (auto *object = worker.data()) {
++		QMetaObject::invokeMethod(
++			object,
++			[object] { object->stopOnThread(); },
++			Qt::BlockingQueuedConnection);
++	}
++	thread.quit();
++	thread.wait();
++	worker = nullptr;
+ }
+ 
+ Server::Server() : _private(std::make_unique<Private>()) {
+-- 
+2.54.0.windows.1
+

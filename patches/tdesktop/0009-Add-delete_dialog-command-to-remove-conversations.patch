@@ -1,0 +1,213 @@
+From 6e0428040030888c988418440cfa6142db07ebfd Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Mon, 21 Dec 2026 22:50:12 +0800
+Subject: [PATCH 09/30] Add delete_dialog command to remove conversations
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 183 +++++++++++++++++++
+ 1 file changed, 183 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 1a9549dc8b..04330b0ee7 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -12408,6 +12408,185 @@ void RunPrivacyCommand(
+ }
+ 
+ 
++struct DeleteDialogState {
++	base::weak_ptr<Main::Session> session;
++	Callback done;
++	PeerId peerId = 0;
++	QString chatId;
++	QString title;
++	QString type;
++	bool leftChannel = false;
++	int attempts = 0;
++	bool finished = false;
++};
++
++void FinishDeleteDialogError(
++		const std::shared_ptr<DeleteDialogState> &state,
++		const QString &message) {
++	if (state->finished) {
++		return;
++	}
++	state->finished = true;
++	state->done(Error(message));
++}
++
++void FinishDeleteDialogOk(
++		const std::shared_ptr<DeleteDialogState> &state) {
++	if (state->finished) {
++		return;
++	}
++	state->finished = true;
++	const auto strongNow = state->session.get();
++	if (strongNow) {
++		if (const auto peerFinal = strongNow->data()
++				.peer(state->peerId)
++				.get()) {
++			strongNow->data().deleteConversationLocally(
++				not_null<PeerData*>(peerFinal));
++		}
++	}
++	auto response = QJsonObject();
++	response.insert(u"deleted"_q, true);
++	response.insert(u"chat_id"_q, state->chatId);
++	response.insert(u"title"_q, state->title);
++	response.insert(u"type"_q, state->type);
++	if (state->leftChannel) {
++		response.insert(u"left"_q, true);
++	}
++	state->done(Ok(response));
++}
++
++void ContinueDeleteDialog(
++		const std::shared_ptr<DeleteDialogState> &state) {
++	if (state->finished) {
++		return;
++	}
++	if (++state->attempts > 50) {
++		FinishDeleteDialogError(
++			state,
++			u"Delete dialog did not finish."_q);
++		return;
++	}
++	const auto strong = state->session.get();
++	if (!strong) {
++		FinishDeleteDialogError(state, u"Session was closed."_q);
++		return;
++	}
++	const auto peerNow = strong->data().peer(state->peerId).get();
++	if (!peerNow) {
++		FinishDeleteDialogOk(state);
++		return;
++	}
++	strong->api().request(MTPmessages_DeleteHistory(
++		MTP_flags(MTPmessages_DeleteHistory::Flags(0)),
++		peerNow->input(),
++		MTP_int(0),
++		MTPint(),
++		MTPint()
++	)).done([=](const MTPmessages_AffectedHistory &result) {
++		if (state->finished) {
++			return;
++		}
++		const auto strongNow = state->session.get();
++		if (!strongNow) {
++			FinishDeleteDialogError(state, u"Session was closed."_q);
++			return;
++		}
++		const auto peerFinal = strongNow->data().peer(state->peerId).get();
++		if (!peerFinal) {
++			FinishDeleteDialogOk(state);
++			return;
++		}
++		const auto offset = strongNow->api().applyAffectedHistory(
++			peerFinal,
++			result);
++		if (offset > 0) {
++			ContinueDeleteDialog(state);
++			return;
++		}
++		FinishDeleteDialogOk(state);
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		if (failError.type() == u"USER_NOT_PARTICIPANT"_q) {
++			FinishDeleteDialogOk(state);
++			return;
++		}
++		FinishDeleteDialogError(
++			state,
++			u"Delete dialog failed: "_q + failError.type());
++	}).send();
++}
++
++void RunDeleteDialogCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	const auto state = std::make_shared<DeleteDialogState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->peerId = peer->id;
++	state->chatId = QString::number(peer->id.value);
++	state->title = peer->name();
++	state->type = PeerType(peer);
++	QTimer::singleShot(30000, &Core::App(), [=] {
++		FinishDeleteDialogError(state, u"Deleting dialog timed out."_q);
++	});
++	if (const auto channel = peer->asChannel()) {
++		if (!channel->amParticipant()) {
++			FinishDeleteDialogOk(state);
++			return;
++		}
++		state->leftChannel = true;
++		session->api().request(MTPchannels_LeaveChannel(
++			channel->inputChannel()
++		)).done([=](const MTPUpdates &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strongNow = state->session.get();
++			if (!strongNow) {
++				FinishDeleteDialogError(state, u"Session was closed."_q);
++				return;
++			}
++			ApplyUpdatesDeferred(strongNow, result);
++			FinishDeleteDialogOk(state);
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			if (failError.type() == u"USER_NOT_PARTICIPANT"_q) {
++				FinishDeleteDialogOk(state);
++				return;
++			}
++			FinishDeleteDialogError(
++				state,
++				u"Delete dialog failed: "_q + failError.type());
++		}).send();
++		return;
++	}
++	ContinueDeleteDialog(state);
++}
++
++
+ } // namespace
+ 
+ void ExecuteExtendedCommands(
+@@ -12468,6 +12647,10 @@ void ExecuteExtendedCommands(
+ 		RunPrivacyCommand(name, args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"delete_dialog"_q) {
++		RunDeleteDialogCommand(args, std::move(done));
++		return;
++	}
+ 	if (name == u"edit_message_media"_q) {
+ 		RunEditMediaCommand(name, args, std::move(done));
+ 		return;
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,306 @@
+From f8b4b74f56754f58b924f64e6ff2f1f00d88aa31 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Wed, 23 Dec 2026 03:46:02 +0800
+Subject: [PATCH 29/30] Add download_sticker command for sticker files and
+ thumbnails
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 261 +++++++++++++++++++
+ 1 file changed, 261 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index d30e626bdb..47d22fa6dd 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -45,6 +45,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_chat_participant_status.h"
+ #include "data/data_community.h"
+ #include "data/data_document.h"
++#include "data/data_document_media.h"
+ #include "data/data_drafts.h"
+ #include "data/data_file_origin.h"
+ #include "data/data_folder.h"
+@@ -109,6 +110,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "storage/storage_domain.h"
+ #include "ui/chat/attach/attach_prepare.h"
+ #include "ui/color_int_conversion.h"
++#include "ui/image/image.h"
+ #include "ui/item_text_options.h"
+ #include "ui/text/text_entity.h"
+ #include "ui/userpic_view.h"
+@@ -4445,6 +4447,263 @@ void DownloadUserPhotoFile(
+ 	});
+ }
+ 
++[[nodiscard]] QString StickerDocumentFormat(DocumentData *document) {
++	if (const auto sticker = document->sticker()) {
++		return (sticker->type == StickerType::Tgs)
++			? u"tgs"_q
++			: (sticker->type == StickerType::Webm)
++			? u"webm"_q
++			: u"webp"_q;
++	}
++	const auto mime = document->mimeString().toLower();
++	if (mime == u"image/webp"_q) {
++		return u"webp"_q;
++	} else if (mime == u"video/webm"_q) {
++		return u"webm"_q;
++	} else if (mime == u"application/x-tgsticker"_q) {
++		return u"tgs"_q;
++	} else if (mime == u"image/png"_q) {
++		return u"png"_q;
++	} else if (mime == u"image/jpeg"_q) {
++		return u"jpg"_q;
++	} else if (mime == u"image/gif"_q) {
++		return u"gif"_q;
++	}
++	const auto suffix = document->filename().section(u'.', -1).toLower();
++	return suffix.isEmpty() ? QString() : suffix;
++}
++
++void DownloadStickerThumbFile(
++		Main::Session *session,
++		not_null<DocumentData*> document,
++		const QString &outputPath,
++		bool overwrite,
++		Callback done) {
++	if (outputPath.isEmpty()) {
++		done(Error(
++			u"output_path is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto info = QFileInfo(outputPath);
++	if (!info.isAbsolute()) {
++		done(Error(u"output_path must be an absolute path."_q));
++		return;
++	}
++	if (info.exists() && info.isDir()) {
++		done(Error(
++			u"output_path is a directory, not a file: "_q + outputPath));
++		return;
++	}
++	if (info.exists() && !overwrite) {
++		done(Error(u"File already exists: "_q + outputPath));
++		return;
++	}
++	if (!info.absoluteDir().exists()) {
++		done(Error(
++			u"Output directory does not exist: "_q + info.absolutePath()));
++		return;
++	}
++	if (document->thumbnailFailed()) {
++		done(Error(u"Sticker thumbnail is not available."_q));
++		return;
++	}
++	if (!document->hasThumbnail()) {
++		done(Error(u"Sticker has no thumbnail."_q));
++		return;
++	}
++	const auto target = info.absoluteFilePath();
++	if (info.exists() && !QFile::remove(target)) {
++		done(Error(u"Failed to overwrite existing file: "_q + target));
++		return;
++	}
++	struct StickerThumbState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString path;
++		QString documentId;
++		QString sourceFormat;
++		QString emoji;
++		DocumentData *document = nullptr;
++		std::shared_ptr<Data::DocumentMedia> view;
++		QTimer *timer = nullptr;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<StickerThumbState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->path = target;
++	state->documentId = QString::number(document->id);
++	state->sourceFormat = StickerDocumentFormat(document.get());
++	state->document = document.get();
++	if (const auto sticker = document->sticker()) {
++		if (!sticker->alt.isEmpty()) {
++			state->emoji = sticker->alt;
++		}
++	}
++	state->view = document->createMediaView();
++	const auto finish = [=](QImage image, const QString &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		if (state->timer) {
++			state->timer->stop();
++			state->timer->deleteLater();
++			state->timer = nullptr;
++		}
++		if (image.isNull() || image.width() <= 0 || image.height() <= 0) {
++			QFile::remove(state->path);
++			state->done(Error(
++				failError.isEmpty()
++					? u"Failed to download sticker thumbnail."_q
++					: failError));
++			return;
++		}
++		const auto suffix = QFileInfo(state->path).suffix().toLower();
++		const auto jpeg = (suffix == u"jpg"_q || suffix == u"jpeg"_q);
++		if (!image.save(
++				state->path,
++				jpeg ? "JPG" : "PNG",
++				jpeg ? 92 : -1)) {
++			QFile::remove(state->path);
++			state->done(Error(u"Failed to save sticker thumbnail."_q));
++			return;
++		}
++		const auto fileInfo = QFileInfo(state->path);
++		auto result = QJsonObject();
++		result.insert(u"document_id"_q, state->documentId);
++		result.insert(u"path"_q, state->path);
++		result.insert(u"size"_q, double(fileInfo.size()));
++		result.insert(u"thumb"_q, true);
++		result.insert(u"format"_q, jpeg ? u"jpg"_q : u"png"_q);
++		result.insert(u"mime"_q, jpeg ? u"image/jpeg"_q : u"image/png"_q);
++		result.insert(u"width"_q, image.width());
++		result.insert(u"height"_q, image.height());
++		if (!state->sourceFormat.isEmpty()) {
++			result.insert(u"source_format"_q, state->sourceFormat);
++		}
++		if (!state->emoji.isEmpty()) {
++			result.insert(u"emoji"_q, state->emoji);
++		}
++		state->done(Ok(result));
++	};
++	const auto check = [=]() -> bool {
++		if (state->finished) {
++			return true;
++		}
++		if (const auto view = state->view.get()) {
++			if (const auto image = view->thumbnail()) {
++				finish(image->original(), QString());
++				return true;
++			}
++		}
++		if (state->document->thumbnailFailed()) {
++			finish(QImage(), u"Sticker thumbnail is not available."_q);
++			return true;
++		}
++		return false;
++	};
++	state->timer = new QTimer(&Core::App());
++	state->timer->setInterval(100);
++	QObject::connect(
++		state->timer,
++		&QTimer::timeout,
++		state->timer,
++		[=] {
++			if (state->finished) {
++				return;
++			}
++			if (!state->session.get()) {
++				finish(QImage(), u"Session was closed."_q);
++				return;
++			}
++			check();
++		});
++	state->timer->start();
++	document->loadThumbnail(document->stickerSetOrigin());
++	check();
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finish(QImage(), u"Sticker thumbnail download timed out."_q);
++	});
++}
++
++void RunDownloadStickerCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto documentId = uint64(0);
++	if (!ParseUint64Arg(args, u"document_id"_q, &documentId, &error)) {
++		done(Error(error));
++		return;
++	}
++	const auto pathValue = args.value(u"output_path"_q);
++	if (!pathValue.isString() || pathValue.toString().trimmed().isEmpty()) {
++		done(Error(
++			u"output_path is required and must be a non-empty string."_q));
++		return;
++	}
++	auto overwrite = false;
++	if (!ParseBool(args, u"overwrite"_q, false, &overwrite, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto thumb = false;
++	if (!ParseBool(args, u"thumb"_q, false, &thumb, &error)) {
++		done(Error(error));
++		return;
++	}
++	const auto found = session->data().document(DocumentId(documentId));
++	if (found->isNull()) {
++		done(Error(
++			u"Sticker document not found in local cache: "_q
++			+ QString::number(documentId)));
++		return;
++	}
++	const auto outputPath = pathValue.toString().trimmed();
++	if (thumb) {
++		DownloadStickerThumbFile(
++			session,
++			found,
++			outputPath,
++			overwrite,
++			std::move(done));
++		return;
++	}
++	const auto format = StickerDocumentFormat(found.get());
++	auto emoji = QString();
++	if (const auto sticker = found->sticker()) {
++		emoji = sticker->alt;
++	}
++	auto identifiers = QJsonObject();
++	identifiers.insert(u"document_id"_q, QString::number(documentId));
++	DownloadMediaData(
++		session,
++		found.get(),
++		nullptr,
++		found->stickerOrGifOrigin(),
++		std::move(identifiers),
++		u"Sticker document is not downloadable."_q,
++		outputPath,
++		overwrite,
++		[=](Result result) {
++			if (result.ok) {
++				result.result.insert(u"thumb"_q, false);
++				if (!format.isEmpty()) {
++					result.result.insert(u"format"_q, format);
++				}
++				if (!emoji.isEmpty()) {
++					result.result.insert(u"emoji"_q, emoji);
++				}
++			}
++			done(std::move(result));
++		});
++}
++
+ [[nodiscard]] QString StoryPrivacyName(Data::StoryPrivacy privacy) {
+ 	switch (privacy) {
+ 	case Data::StoryPrivacy::Public:
+@@ -40004,6 +40263,8 @@ void ExecuteExtendedCommands(
+ 			pathValue.toString().trimmed(),
+ 			overwrite,
+ 			std::move(done));
++	} else if (name == u"download_sticker"_q) {
++		RunDownloadStickerCommand(args, std::move(done));
+ 	} else if (name == u"get_peer_photo"_q) {
+ 		auto error = QString();
+ 		const auto session = LookupSession(args, &error);
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,378 @@
+From 5538ed7af0330ed3884e0c2815188ed0e7f8d3cd Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 07:42:22 +0800
+Subject: [PATCH 14/30] Serialize bot reply markup and add click_bot_button
+ command
+
+- SerializeMessage emits reply_markup for inline and reply keyboards
+- refresh cached reply markup from fetched history in get_messages
+- click_bot_button: messages.getBotCallbackAnswer for callback buttons
+---
+ Telegram/SourceFiles/control/control_api.cpp | 314 ++++++++++++++++++-
+ 1 file changed, 313 insertions(+), 1 deletion(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index d9f6ef58da..ba5fb0b106 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -86,7 +86,9 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "dialogs/dialogs_row.h"
+ #include "history/history.h"
+ #include "history/history_item.h"
++#include "history/history_item_components.h"
+ #include "history/history_item_helpers.h"
++#include "history/history_item_reply_markup.h"
+ #include "history/view/history_view_element.h"
+ #include "main/main_account.h"
+ #include "main/main_app_config.h"
+@@ -369,6 +371,116 @@ constexpr auto kMaxBulkForward = 100;
+ 	return SerializeChatHistory(history);
+ }
+ 
++[[nodiscard]] QString MarkupButtonTypeName(
++		HistoryMessageMarkupButton::Type type) {
++	using Type = HistoryMessageMarkupButton::Type;
++	switch (type) {
++	case Type::Default: return u"default"_q;
++	case Type::Url: return u"url"_q;
++	case Type::Callback: return u"callback"_q;
++	case Type::CallbackWithPassword: return u"callback_with_password"_q;
++	case Type::RequestPhone: return u"request_phone"_q;
++	case Type::RequestLocation: return u"request_location"_q;
++	case Type::RequestPoll: return u"request_poll"_q;
++	case Type::RequestPeer: return u"request_peer"_q;
++	case Type::SwitchInline: return u"switch_inline"_q;
++	case Type::SwitchInlineSame: return u"switch_inline_same"_q;
++	case Type::Game: return u"game"_q;
++	case Type::Buy: return u"buy"_q;
++	case Type::Auth: return u"auth"_q;
++	case Type::UserProfile: return u"user_profile"_q;
++	case Type::WebView: return u"web_view"_q;
++	case Type::SimpleWebView: return u"simple_web_view"_q;
++	case Type::CopyText: return u"copy_text"_q;
++	case Type::Disabled: return u"disabled"_q;
++	case Type::SuggestDecline: return u"suggest_decline"_q;
++	case Type::SuggestAccept: return u"suggest_accept"_q;
++	case Type::SuggestChange: return u"suggest_change"_q;
++	case Type::CreateBot: return u"create_bot"_q;
++	default: return u"other"_q;
++	}
++}
++
++[[nodiscard]] QJsonObject SerializeMarkupButton(
++		const HistoryMessageMarkupButton &button) {
++	auto object = QJsonObject();
++	object.insert(u"text"_q, button.text);
++	object.insert(u"type"_q, MarkupButtonTypeName(button.type));
++	using Type = HistoryMessageMarkupButton::Type;
++	const auto type = button.type;
++	if (type == Type::Callback || type == Type::CallbackWithPassword) {
++		object.insert(
++			u"data"_q,
++			QString::fromLatin1(button.data.toBase64()));
++	} else if (type == Type::Url
++		|| type == Type::WebView
++		|| type == Type::SimpleWebView
++		|| type == Type::Auth
++		|| type == Type::UserProfile) {
++		object.insert(u"url"_q, QString::fromUtf8(button.data));
++	}
++	if (button.buttonId != 0) {
++		object.insert(
++			u"button_id"_q,
++			QString::number(button.buttonId));
++	}
++	if (!button.forwardText.isEmpty()) {
++		object.insert(u"forward_text"_q, button.forwardText);
++	}
++	return object;
++}
++
++[[nodiscard]] QJsonObject SerializeReplyMarkup(
++		const HistoryMessageReplyMarkup *markup) {
++	auto rows = QJsonArray();
++	if (markup) {
++		for (const auto &row : markup->data.rows) {
++			auto rowArray = QJsonArray();
++			for (const auto &button : row) {
++				rowArray.append(SerializeMarkupButton(button));
++			}
++			rows.append(rowArray);
++		}
++	}
++	auto object = QJsonObject();
++	object.insert(u"rows"_q, rows);
++	return object;
++}
++
++void ApplyFetchedReplyMarkups(
++		Main::Session *session,
++		const MTPmessages_Messages &result) {
++	const auto applyList = [&](const MTPVector<MTPMessage> &list) {
++		for (const auto &message : list.v) {
++			message.match([](const MTPDmessageEmpty &) {
++			}, [&](const MTPDmessage &data) {
++				const auto markup = data.vreply_markup();
++				if (!markup) {
++					return;
++				}
++				const auto peerId = peerFromMTP(data.vpeer_id());
++				const auto item = session->data().message(
++					peerId,
++					MsgId(data.vid().v));
++				if (!item) {
++					return;
++				}
++				item->updateReplyMarkup(
++					HistoryMessageMarkupData(data.vreply_markup()));
++			}, [](const MTPDmessageService &) {
++			});
++		}
++	};
++	result.match([&](const MTPDmessages_messages &data) {
++		applyList(data.vmessages());
++	}, [&](const MTPDmessages_messagesSlice &data) {
++		applyList(data.vmessages());
++	}, [&](const MTPDmessages_channelMessages &data) {
++		applyList(data.vmessages());
++	}, [](const MTPDmessages_messagesNotModified &) {
++	});
++}
++
+ [[nodiscard]] QJsonObject SerializeMessage(HistoryItem *item) {
+ 	auto object = QJsonObject();
+ 	object.insert(u"message_id"_q, double(item->id.bare));
+@@ -392,6 +504,15 @@ constexpr auto kMaxBulkForward = 100;
+ 			u"grouped_id"_q,
+ 			QString::number(groupId.raw()));
+ 	}
++	if (const auto markup = item->Get<HistoryMessageReplyMarkup>()) {
++		if (!markup->data.rows.empty()) {
++			auto reply = SerializeReplyMarkup(markup);
++			reply.insert(
++				u"inline"_q,
++				bool(markup->data.flags & ReplyMarkupFlag::Inline));
++			object.insert(u"reply_markup"_q, std::move(reply));
++		}
++	}
+ 	return object;
+ }
+ 
+@@ -17042,6 +17163,193 @@ void RunDiscussionAndMiscCommand(
+ 			state->finished = true;
+ 			state->done(Error(u"Toggling todo item timed out."_q));
+ 		});
++	} else if (name == u"click_bot_button"_q) {
++		auto error = QString();
++		const auto session = LookupSession(args, &error);
++		if (!session) {
++			done(Error(error));
++			return;
++		}
++		const auto chatValue = args.value(u"chat"_q);
++		if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++			done(Error(u"chat is required and must be a non-empty string."_q));
++			return;
++		}
++		auto messageId = 0;
++		if (!ParseInt(
++				args,
++				u"message_id"_q,
++				0,
++				1,
++				0x7FFFFFFF,
++				&messageId,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		const auto rowValue = args.value(u"row"_q);
++		const auto columnValue = args.value(u"column"_q);
++		if (rowValue.isUndefined() || rowValue.isNull()) {
++			done(Error(
++				u"row is required and must be a non-negative integer."_q));
++			return;
++		}
++		if (columnValue.isUndefined() || columnValue.isNull()) {
++			done(Error(
++				u"column is required and must be a non-negative integer."_q));
++			return;
++		}
++		auto row = 0;
++		auto column = 0;
++		if (!ParseInt(
++				args,
++				u"row"_q,
++				0,
++				0,
++				0x7FFFFFFF,
++				&row,
++				&error)
++			|| !ParseInt(
++				args,
++				u"column"_q,
++				0,
++				0,
++				0x7FFFFFFF,
++				&column,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		const auto peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		const auto item = FindMessage(session, peer, messageId);
++		if (!item) {
++			done(Error(
++				u"Message not found in local cache: "_q
++				+ QString::number(messageId)));
++			return;
++		}
++		const auto markup = item->Get<HistoryMessageReplyMarkup>();
++		if (!markup || markup->data.rows.empty()) {
++			done(Error(u"Message has no inline buttons."_q));
++			return;
++		}
++		const auto rowCount = int(markup->data.rows.size());
++		if (row < 0 || row >= rowCount) {
++			done(Error(
++				u"Button row is out of range: "_q
++				+ QString::number(row)
++				+ u" (rows: "_q
++				+ QString::number(rowCount)
++				+ u")."_q));
++			return;
++		}
++		const auto &rowButtons = markup->data.rows[row];
++		const auto columnCount = int(rowButtons.size());
++		if (column < 0 || column >= columnCount) {
++			done(Error(
++				u"Button column is out of range: "_q
++				+ QString::number(column)
++				+ u" (columns in row "_q
++				+ QString::number(row)
++				+ u": "_q
++				+ QString::number(columnCount)
++				+ u")."_q));
++			return;
++		}
++		const auto &button = rowButtons[column];
++		using ButtonType = HistoryMessageMarkupButton::Type;
++		const auto buttonType = button.type;
++		if (buttonType != ButtonType::Callback) {
++			done(Error(
++				u"Button type \""_q
++				+ MarkupButtonTypeName(buttonType)
++				+ (buttonType == ButtonType::CallbackWithPassword
++					? u"\" requires a cloud password and is not "
++						u"supported by click_bot_button."_q
++					: u"\" cannot be clicked with click_bot_button "
++						u"(only callback buttons are supported)."_q)));
++			return;
++		}
++		struct ClickBotButtonState {
++			Callback done;
++			QString chatId;
++			QString buttonText;
++			QString buttonType;
++			QString buttonData;
++			int row = 0;
++			int column = 0;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<ClickBotButtonState>();
++		state->done = std::move(done);
++		state->chatId = QString::number(peer->id.value);
++		state->buttonText = button.text;
++		state->buttonType = MarkupButtonTypeName(buttonType);
++		state->buttonData = QString::fromLatin1(button.data.toBase64());
++		state->row = row;
++		state->column = column;
++		using Flag = MTPmessages_GetBotCallbackAnswer::Flag;
++		session->api().request(MTPmessages_GetBotCallbackAnswer(
++			MTP_flags(Flag::f_data),
++			peer->input(),
++			MTP_int(item->id),
++			MTP_bytes(button.data),
++			MTP_inputCheckPasswordEmpty()
++		)).done([=](const MTPmessages_BotCallbackAnswer &result) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			const auto &data = result.data();
++			auto answer = QJsonObject();
++			if (const auto message = data.vmessage()) {
++				const auto text = qs(*message);
++				if (!text.isEmpty()) {
++					answer.insert(u"text"_q, text);
++				}
++			}
++			if (const auto url = data.vurl()) {
++				const auto link = qs(*url);
++				if (!link.isEmpty()) {
++					answer.insert(u"url"_q, link);
++				}
++			}
++			answer.insert(u"alert"_q, data.is_alert());
++			answer.insert(u"cache_time"_q, int(data.vcache_time().v));
++			auto buttonObject = QJsonObject();
++			buttonObject.insert(u"text"_q, state->buttonText);
++			buttonObject.insert(u"type"_q, state->buttonType);
++			buttonObject.insert(u"data"_q, state->buttonData);
++			auto response = QJsonObject();
++			response.insert(u"clicked"_q, true);
++			response.insert(u"chat_id"_q, state->chatId);
++			response.insert(u"message_id"_q, messageId);
++			response.insert(u"row"_q, state->row);
++			response.insert(u"column"_q, state->column);
++			response.insert(u"button"_q, buttonObject);
++			response.insert(u"answer"_q, answer);
++			state->done(Ok(response));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Click bot button failed: "_q + failError.type()));
++		}).send();
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(u"Clicking bot button timed out."_q));
++		});
+ 	} else if (name == u"logout_account"_q) {
+ 		auto error = QString();
+ 		const auto session = LookupSession(args, &error);
+@@ -17286,6 +17594,7 @@ void ExecuteExtendedCommands(
+ 		|| name == u"mark_chat_unread"_q
+ 		|| name == u"retract_vote"_q
+ 		|| name == u"toggle_todo_item"_q
++		|| name == u"click_bot_button"_q
+ 		|| name == u"logout_account"_q
+ 		|| name == u"delete_account"_q) {
+ 		RunDiscussionAndMiscCommand(name, args, std::move(done));
+@@ -32231,8 +32540,11 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			history,
+ 			anchor,
+ 			Data::LoadDirection::Before,
+-			[=](const MTPmessages_Messages &) {
++			[=](const MTPmessages_Messages &result) {
+ 				crl::on_main([=] {
++					if (const auto strong = stateCopy->session.get()) {
++						ApplyFetchedReplyMarkups(strong, result);
++					}
+ 					FinishFetch(stateCopy, false);
+ 				});
+ 			});
+-- 
+2.54.0.windows.1
+

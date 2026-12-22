@@ -1,0 +1,432 @@
+From 506ad1ae997a7508cb6f82427896152d13432ca1 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Wed, 23 Dec 2026 01:38:35 +0800
+Subject: [PATCH 25/30] Add sticker set search, featured and recent sticker
+ commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 394 +++++++++++++++++++
+ 1 file changed, 394 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 391dc718a6..d6f0e1f03b 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -25040,6 +25040,391 @@ void RunReportReactionCommand(
+ 	}).send();
+ }
+ 
++[[nodiscard]] QJsonObject SerializeStickerSetSearchResult(
++		Data::StickersSet *set,
++		int maxStickers) {
++	auto object = SerializeStickerSet(set, maxStickers);
++	object.insert(
++		u"featured"_q,
++		!!(set->flags & Data::StickersSetFlag::Featured));
++	object.insert(
++		u"unread"_q,
++		!!(set->flags & Data::StickersSetFlag::Unread));
++	auto covers = QJsonArray();
++	for (auto i = 0; i < int(set->covers.size()); ++i) {
++		covers.append(SerializeStickerDocument(set->covers[i], i));
++	}
++	object.insert(u"covers"_q, covers);
++	return object;
++}
++
++void RunSearchStickerSetsCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto queryValue = args.value(u"query"_q);
++	if (!queryValue.isString() || queryValue.toString().trimmed().isEmpty()) {
++		done(Error(u"query is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto query = queryValue.toString().trimmed();
++	auto excludeFeatured = false;
++	if (!ParseBool(
++			args,
++			u"exclude_featured"_q,
++			false,
++			&excludeFeatured,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto limit = 50;
++	auto offset = 0;
++	auto stickersPerSet = 0;
++	if (!ParseInt(args, u"limit"_q, 50, 1, 200, &limit, &error)
++		|| !ParseInt(
++			args,
++			u"offset"_q,
++			0,
++			0,
++			1000000,
++			&offset,
++			&error)
++		|| !ParseInt(
++			args,
++			u"stickers_per_set"_q,
++			0,
++			0,
++			200,
++			&stickersPerSet,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	struct SearchSetsState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString query;
++		bool excludeFeatured = false;
++		int limit = 50;
++		int offset = 0;
++		int stickersPerSet = 0;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<SearchSetsState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->query = query;
++	state->excludeFeatured = excludeFeatured;
++	state->limit = limit;
++	state->offset = offset;
++	state->stickersPerSet = stickersPerSet;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Searching sticker sets timed out."_q));
++	});
++	using Flag = MTPmessages_SearchStickerSets::Flag;
++	auto flags = MTPmessages_SearchStickerSets::Flags(0);
++	if (excludeFeatured) {
++		flags |= Flag::f_exclude_featured;
++	}
++	session->api().request(MTPmessages_SearchStickerSets(
++		MTP_flags(flags),
++		MTP_string(query),
++		MTP_long(0)
++	)).done([=](const MTPmessages_FoundStickerSets &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto response = QJsonObject();
++		response.insert(u"query"_q, state->query);
++		response.insert(u"exclude_featured"_q, state->excludeFeatured);
++		auto sets = QJsonArray();
++		auto total = 0;
++		auto hash = uint64(0);
++		auto notModified = false;
++		result.match(
++			[&](const MTPDmessages_foundStickerSetsNotModified &) {
++				notModified = true;
++			},
++			[&](const MTPDmessages_foundStickerSets &data) {
++				hash = data.vhash().v;
++				total = int(data.vsets().v.size());
++				auto added = 0;
++				for (auto i = state->offset; i < total; ++i) {
++					if (added >= state->limit) {
++						break;
++					}
++					const auto set = strong->data().stickers().feedSet(
++						data.vsets().v[i]);
++					sets.append(SerializeStickerSetSearchResult(
++						set.get(),
++						state->stickersPerSet));
++					++added;
++				}
++			});
++		response.insert(u"sets"_q, sets);
++		response.insert(u"count"_q, int(sets.size()));
++		response.insert(u"total"_q, total);
++		response.insert(u"hash"_q, QString::number(hash));
++		response.insert(u"offset"_q, state->offset);
++		response.insert(u"limit"_q, state->limit);
++		response.insert(u"stickers_per_set"_q, state->stickersPerSet);
++		if (notModified) {
++			response.insert(u"not_modified"_q, true);
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Search sticker sets failed: "_q + failError.type()));
++	}).send();
++}
++
++void RunGetFeaturedStickersCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto limit = 50;
++	auto offset = 0;
++	auto stickersPerSet = 0;
++	if (!ParseInt(args, u"limit"_q, 50, 1, 200, &limit, &error)
++		|| !ParseInt(
++			args,
++			u"offset"_q,
++			0,
++			0,
++			1000000,
++			&offset,
++			&error)
++		|| !ParseInt(
++			args,
++			u"stickers_per_set"_q,
++			0,
++			0,
++			200,
++			&stickersPerSet,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	struct FeaturedState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		int limit = 50;
++		int offset = 0;
++		int stickersPerSet = 0;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<FeaturedState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->limit = limit;
++	state->offset = offset;
++	state->stickersPerSet = stickersPerSet;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Loading featured stickers timed out."_q));
++	});
++	session->api().request(MTPmessages_GetFeaturedStickers(
++		MTP_long(0)
++	)).done([=](const MTPmessages_FeaturedStickers &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		strong->data().stickers().featuredSetsReceived(result);
++		auto response = QJsonObject();
++		auto sets = QJsonArray();
++		auto total = 0;
++		auto countTotal = 0;
++		auto hash = uint64(0);
++		auto premium = false;
++		auto unread = QJsonArray();
++		auto notModified = false;
++		result.match(
++			[&](const MTPDmessages_featuredStickersNotModified &data) {
++				notModified = true;
++				countTotal = int(data.vcount().v);
++			},
++			[&](const MTPDmessages_featuredStickers &data) {
++				hash = data.vhash().v;
++				countTotal = int(data.vcount().v);
++				premium = data.is_premium();
++				total = int(data.vsets().v.size());
++				for (const auto &id : data.vunread().v) {
++					unread.append(QString::number(id.v));
++				}
++				auto added = 0;
++				for (auto i = state->offset; i < total; ++i) {
++					if (added >= state->limit) {
++						break;
++					}
++					const auto set = strong->data().stickers().feedSet(
++						data.vsets().v[i]);
++					sets.append(SerializeStickerSetSearchResult(
++						set.get(),
++						state->stickersPerSet));
++					++added;
++				}
++			});
++		response.insert(u"sets"_q, sets);
++		response.insert(u"count"_q, int(sets.size()));
++		response.insert(u"total"_q, total);
++		response.insert(u"count_total"_q, countTotal);
++		response.insert(u"hash"_q, QString::number(hash));
++		response.insert(u"premium"_q, premium);
++		response.insert(u"unread"_q, unread);
++		response.insert(u"offset"_q, state->offset);
++		response.insert(u"limit"_q, state->limit);
++		response.insert(u"stickers_per_set"_q, state->stickersPerSet);
++		if (notModified) {
++			response.insert(u"not_modified"_q, true);
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Get featured stickers failed: "_q
++			+ failError.type()));
++	}).send();
++}
++
++void RunSaveRecentStickerCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto documentId = uint64(0);
++	if (!ParseUint64Arg(args, u"document_id"_q, &documentId, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto unsave = false;
++	auto attached = false;
++	if (!ParseBool(args, u"unsave"_q, false, &unsave, &error)
++		|| !ParseBool(
++			args,
++			u"attached"_q,
++			false,
++			&attached,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto document = session->data().document(
++		DocumentId(documentId));
++	if (!document) {
++		done(Error(
++			u"Document not found in local cache: "_q
++			+ QString::number(documentId)));
++		return;
++	}
++	if (!document->sticker()) {
++		done(Error(
++			u"Document is not a sticker: "_q
++			+ QString::number(documentId)));
++		return;
++	}
++	struct SaveRecentState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString documentId;
++		bool unsave = false;
++		bool attached = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<SaveRecentState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->documentId = QString::number(documentId);
++	state->unsave = unsave;
++	state->attached = attached;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Saving recent sticker timed out."_q));
++	});
++	using Flag = MTPmessages_SaveRecentSticker::Flag;
++	auto flags = MTPmessages_SaveRecentSticker::Flags(0);
++	if (attached) {
++		flags |= Flag::f_attached;
++	}
++	session->api().request(MTPmessages_SaveRecentSticker(
++		MTP_flags(flags),
++		document->mtpInput(),
++		MTP_bool(unsave)
++	)).done([=](const MTPBool &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		if (state->unsave) {
++			if (const auto strong = state->session.get()) {
++				if (const auto docNow = strong->data().document(
++						DocumentId(documentId))) {
++					strong->data().stickers().removeFromRecentSet(
++						docNow);
++				}
++			}
++		}
++		auto response = QJsonObject();
++		response.insert(u"updated"_q, true);
++		response.insert(u"document_id"_q, state->documentId);
++		response.insert(u"recent"_q, !state->unsave);
++		response.insert(u"attached"_q, state->attached);
++		response.insert(u"toggled"_q, mtpIsTrue(result));
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Save recent sticker failed: "_q
++			+ failError.type()));
++	}).send();
++}
++
+ void RunExtraVariantCommand(
+ 		const QString &name,
+ 		const QJsonObject &args,
+@@ -25070,6 +25455,12 @@ void RunExtraVariantCommand(
+ 		RunToggleStickerSetCommand(args, std::move(done));
+ 	} else if (name == u"save_gif"_q) {
+ 		RunSaveGifCommand(args, std::move(done));
++	} else if (name == u"search_sticker_sets"_q) {
++		RunSearchStickerSetsCommand(args, std::move(done));
++	} else if (name == u"get_featured_stickers"_q) {
++		RunGetFeaturedStickersCommand(args, std::move(done));
++	} else if (name == u"save_recent_sticker"_q) {
++		RunSaveRecentStickerCommand(args, std::move(done));
+ 	} else if (name == u"get_inline_bot_results"_q) {
+ 		RunGetInlineBotResultsCommand(args, std::move(done));
+ 	} else if (name == u"send_inline_bot_result"_q) {
+@@ -25179,6 +25570,9 @@ void ExecuteExtendedCommands(
+ 		|| name == u"fave_sticker"_q
+ 		|| name == u"toggle_sticker_set"_q
+ 		|| name == u"save_gif"_q
++		|| name == u"search_sticker_sets"_q
++		|| name == u"get_featured_stickers"_q
++		|| name == u"save_recent_sticker"_q
+ 		|| name == u"get_inline_bot_results"_q
+ 		|| name == u"send_inline_bot_result"_q
+ 		|| name == u"get_left_channels"_q
+-- 
+2.54.0.windows.1
+

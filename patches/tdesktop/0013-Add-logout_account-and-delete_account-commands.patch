@@ -1,0 +1,265 @@
+From 75b70fce5b72910fdfc755f0fe34390ca8e4788a Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 07:03:07 +0800
+Subject: [PATCH 13/30] Add logout_account and delete_account commands
+
+- logout_account: Account::logOut with session-ended wait and timeout
+- delete_account: account.getPassword + SRP check + account.deleteAccount, local forcedLogOut on success
+---
+ Telegram/SourceFiles/control/control_api.cpp | 233 ++++++++++++++++++-
+ 1 file changed, 232 insertions(+), 1 deletion(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 2bb5650756..d9f6ef58da 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -17042,6 +17042,235 @@ void RunDiscussionAndMiscCommand(
+ 			state->finished = true;
+ 			state->done(Error(u"Toggling todo item timed out."_q));
+ 		});
++	} else if (name == u"logout_account"_q) {
++		auto error = QString();
++		const auto session = LookupSession(args, &error);
++		if (!session) {
++			done(Error(error));
++			return;
++		}
++		auto &domain = Core::App().domain();
++		auto accountIndex = -1;
++		for (const auto &entry : domain.accounts()) {
++			if (entry.account.get() == &session->account()) {
++				accountIndex = entry.index;
++				break;
++			}
++		}
++		struct LogoutState {
++			Callback done;
++			base::weak_ptr<Main::Account> account;
++			int accountIndex = -1;
++			QString userId;
++			QString userName;
++			bool finished = false;
++			rpl::lifetime lifetime;
++		};
++		const auto state = std::make_shared<LogoutState>();
++		state->done = std::move(done);
++		state->account = base::make_weak(&session->account());
++		state->accountIndex = accountIndex;
++		state->userId = QString::number(session->user()->id.value);
++		state->userName = session->user()->name();
++		const auto finishOk = [=]() {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->lifetime.destroy();
++			auto response = QJsonObject();
++			response.insert(u"logged_out"_q, true);
++			response.insert(u"account_index"_q, state->accountIndex);
++			response.insert(u"user_id"_q, state->userId);
++			response.insert(u"user_name"_q, state->userName);
++			state->done(Ok(response));
++		};
++		const auto finishError = [=](const QString &message) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->lifetime.destroy();
++			state->done(Error(message));
++		};
++		const auto account = state->account.get();
++		if (!account) {
++			finishError(u"Account is no longer available."_q);
++			return;
++		}
++		if (account->loggingOut()) {
++			finishError(u"Account is already logging out."_q);
++			return;
++		}
++		account->sessionChanges(
++		) | rpl::filter([=](Main::Session *session) {
++			return !session;
++		}) | rpl::on_next([=] {
++			finishOk();
++		}, state->lifetime);
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishError(
++				u"Logout timed out (the logout may still complete)."_q);
++		});
++		account->logOut();
++	} else if (name == u"delete_account"_q) {
++		auto error = QString();
++		const auto session = LookupSession(args, &error);
++		if (!session) {
++			done(Error(error));
++			return;
++		}
++		auto password = QString();
++		const auto passwordValue = args.value(u"password"_q);
++		if (!passwordValue.isUndefined() && !passwordValue.isNull()) {
++			if (!passwordValue.isString()) {
++				done(Error(u"password must be a string."_q));
++				return;
++			}
++			password = passwordValue.toString();
++		}
++		auto reason = QString(u"MCP delete_account"_q);
++		const auto reasonValue = args.value(u"reason"_q);
++		if (!reasonValue.isUndefined() && !reasonValue.isNull()) {
++			if (!reasonValue.isString()) {
++				done(Error(u"reason must be a string."_q));
++				return;
++			}
++			reason = reasonValue.toString().trimmed();
++			if (reason.isEmpty()) {
++				reason = u"MCP delete_account"_q;
++			}
++		}
++		auto &domain = Core::App().domain();
++		auto accountIndex = -1;
++		for (const auto &entry : domain.accounts()) {
++			if (entry.account.get() == &session->account()) {
++				accountIndex = entry.index;
++				break;
++			}
++		}
++		struct DeleteAccountState {
++			base::weak_ptr<Main::Session> session;
++			base::weak_ptr<Main::Account> account;
++			Callback done;
++			QString password;
++			QString reason;
++			int accountIndex = -1;
++			QString userId;
++			QString userName;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<DeleteAccountState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->account = base::make_weak(&session->account());
++		state->done = std::move(done);
++		state->password = password;
++		state->reason = reason;
++		state->accountIndex = accountIndex;
++		state->userId = QString::number(session->user()->id.value);
++		state->userName = session->user()->name();
++		const auto finishError = [=](const QString &message) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(message));
++		};
++		const auto finishOk = [=]() {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			if (const auto account = state->account.get()) {
++				account->forcedLogOut();
++			}
++			auto response = QJsonObject();
++			response.insert(u"deleted"_q, true);
++			response.insert(u"account_index"_q, state->accountIndex);
++			response.insert(u"user_id"_q, state->userId);
++			response.insert(u"user_name"_q, state->userName);
++			state->done(Ok(response));
++		};
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishError(u"Deleting account timed out."_q);
++		});
++		session->api().request(MTPaccount_GetPassword()).done(
++		[=](const MTPaccount_Password &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			auto checkRequest = Core::CloudPasswordCheckRequest();
++			auto hasPassword = false;
++			auto unknownAlgorithm = false;
++			result.match([&](const MTPDaccount_password &data) {
++				base::RandomAddSeed(
++					bytes::make_span(data.vsecure_random().v));
++				const auto parsed = Core::ParseCloudPasswordState(data);
++				hasPassword = parsed.hasPassword;
++				checkRequest = parsed.mtp.request;
++				unknownAlgorithm = parsed.mtp.unknownAlgorithm;
++			});
++			if (hasPassword) {
++				if (state->password.isEmpty()) {
++					finishError(
++						u"Cloud password is required to delete this "
++						u"account. Pass password to delete_account."_q);
++					return;
++				}
++				if (!checkRequest) {
++					finishError(
++						unknownAlgorithm
++							? u"Unsupported cloud password algorithm."_q
++							: u"Failed to load cloud password state."_q);
++					return;
++				}
++				const auto utf8 = state->password.toUtf8();
++				const auto hash = Core::ComputeCloudPasswordHash(
++					checkRequest.algo,
++					bytes::make_span(utf8));
++				const auto check = Core::ComputeCloudPasswordCheck(
++					checkRequest,
++					hash);
++				if (!check) {
++					finishError(
++						u"Failed to compute the cloud password check."_q);
++					return;
++				}
++				using Flag = MTPaccount_DeleteAccount::Flag;
++				strong->api().request(MTPaccount_DeleteAccount(
++					MTP_flags(Flag::f_password),
++					MTP_string(state->reason),
++					check.result
++				)).done([=](const MTPBool &) {
++					finishOk();
++				}).fail([=](const MTP::Error &failError) {
++					finishError(
++						u"Delete account failed: "_q
++						+ failError.type());
++				}).send();
++			} else {
++				strong->api().request(MTPaccount_DeleteAccount(
++					MTP_flags(0),
++					MTP_string(state->reason),
++					MTPInputCheckPasswordSRP()
++				)).done([=](const MTPBool &) {
++					finishOk();
++				}).fail([=](const MTP::Error &failError) {
++					finishError(
++						u"Delete account failed: "_q
++						+ failError.type());
++				}).send();
++			}
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Failed to load cloud password state: "_q
++				+ failError.type());
++		}).send();
+ 	}
+ }
+ 
+@@ -17056,7 +17285,9 @@ void ExecuteExtendedCommands(
+ 		|| name == u"terminate_other_sessions"_q
+ 		|| name == u"mark_chat_unread"_q
+ 		|| name == u"retract_vote"_q
+-		|| name == u"toggle_todo_item"_q) {
++		|| name == u"toggle_todo_item"_q
++		|| name == u"logout_account"_q
++		|| name == u"delete_account"_q) {
+ 		RunDiscussionAndMiscCommand(name, args, std::move(done));
+ 		return;
+ 	}
+-- 
+2.54.0.windows.1
+

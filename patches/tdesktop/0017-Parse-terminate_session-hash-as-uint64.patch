@@ -1,0 +1,51 @@
+From 377a9400901ec890edbfc51ac912787c6936b074 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 08:54:44 +0800
+Subject: [PATCH 17/30] Parse terminate_session hash as uint64
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 28 +++++++++++++-------
+ 1 file changed, 18 insertions(+), 10 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 7cdaed1791..dced44a0d2 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -16770,16 +16770,24 @@ void RunDiscussionAndMiscCommand(
+ 				u"get_active_sessions."_q));
+ 			return;
+ 		}
+-		auto hash = qint64(0);
+-		if (!ParseInt64Arg(
+-				args,
+-				u"hash"_q,
+-				0,
+-				0,
+-				0x7FFF'FFFF'FFFF'FFFFLL,
+-				&hash,
+-				&error)) {
+-			done(Error(error));
++		auto hash = uint64(0);
++		auto hashOk = false;
++		if (hashValue.isString()) {
++			hash = hashValue.toString().trimmed().toULongLong(&hashOk);
++		} else if (hashValue.isDouble()) {
++			const auto number = hashValue.toDouble();
++			hashOk = qIsFinite(number)
++				&& number > 0
++				&& number <= 9007199254740991.0
++				&& double(qint64(number)) == number;
++			if (hashOk) {
++				hash = uint64(qint64(number));
++			}
++		}
++		if (!hashOk || !hash) {
++			done(Error(
++				u"hash must be a positive session hash from "
++				u"get_active_sessions."_q));
+ 			return;
+ 		}
+ 		struct TerminateSessionState {
+-- 
+2.54.0.windows.1
+

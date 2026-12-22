@@ -1,0 +1,28 @@
+From 45e32720ce1a587ee93e455831c76557c3d3e92d Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Wed, 23 Dec 2026 02:37:51 +0800
+Subject: [PATCH 27/30] Expose encrypted_requests_disabled in active sessions
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index d0b4db9156..5967eab4c1 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -16797,6 +16797,11 @@ void RunDiscussionAndMiscCommand(
+ 				if (auth.is_call_requests_disabled()) {
+ 					object.insert(u"calls_disabled"_q, true);
+ 				}
++				if (auth.is_encrypted_requests_disabled()) {
++					object.insert(
++						u"encrypted_requests_disabled"_q,
++						true);
++				}
+ 				sessions.append(object);
+ 			}
+ 			auto response = QJsonObject();
+-- 
+2.54.0.windows.1
+

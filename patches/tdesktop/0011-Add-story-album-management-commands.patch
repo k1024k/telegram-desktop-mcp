@@ -1,0 +1,584 @@
+From 2389d809d8283c3898f89dad2e40ce8f738e0556 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 06:10:22 +0800
+Subject: [PATCH 11/30] Add story album management commands
+
+- get_story_albums, get_story_album_stories, create_story_album, update_story_album, delete_story_album, reorder_story_albums
+- keep local cached story album_ids in sync after create/update/delete
+---
+ Telegram/SourceFiles/control/control_api.cpp | 545 +++++++++++++++++++
+ 1 file changed, 545 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 58a32c7f7d..2a6595cc49 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -4346,6 +4346,34 @@ void DownloadUserPhotoFile(
+ 	return object;
+ }
+ 
++[[nodiscard]] QJsonObject SerializeStoryAlbum(const MTPStoryAlbum &album) {
++	const auto &data = album.data();
++	auto object = QJsonObject();
++	object.insert(u"album_id"_q, int(data.valbum_id().v));
++	object.insert(u"title"_q, qs(data.vtitle()));
++	if (const auto photo = data.vicon_photo()) {
++		const auto id = photo->match([](const MTPDphoto &photo) {
++			return uint64(photo.vid().v);
++		}, [](const MTPDphotoEmpty &) {
++			return uint64(0);
++		});
++		if (id) {
++			object.insert(u"icon_photo_id"_q, QString::number(id));
++		}
++	}
++	if (const auto video = data.vicon_video()) {
++		const auto id = video->match([](const MTPDdocument &document) {
++			return uint64(document.vid().v);
++		}, [](const MTPDdocumentEmpty &) {
++			return uint64(0);
++		});
++		if (id) {
++			object.insert(u"icon_video_id"_q, QString::number(id));
++		}
++	}
++	return object;
++}
++
+ void AppendPeerFields(QJsonObject &object, PeerData *peer) {
+ 	object.insert(u"peer_id"_q, QString::number(peer->id.value));
+ 	object.insert(u"type"_q, PeerType(peer));
+@@ -11236,6 +11264,514 @@ void RunStoryManageCommand(
+ 		});
+ }
+ 
++[[nodiscard]] bool ParseStoryIdListArg(
++		const QJsonObject &args,
++		const QString &name,
++		bool required,
++		bool allowEmpty,
++		QVector<MTPint> *out,
++		std::vector<int> *plain,
++		QString *error) {
++	const auto value = args.value(name);
++	if (value.isUndefined() || value.isNull()) {
++		if (required) {
++			*error = name
++				+ u" is required and must be an array of story ids."_q;
++			return false;
++		}
++		return true;
++	}
++	if (!value.isArray()) {
++		*error = name + u" must be an array of story ids."_q;
++		return false;
++	}
++	const auto array = value.toArray();
++	if (array.size() > 100) {
++		*error = name + u" must contain at most 100 ids."_q;
++		return false;
++	}
++	if (array.isEmpty() && !allowEmpty) {
++		*error = name + u" must contain between 1 and 100 ids."_q;
++		return false;
++	}
++	for (auto i = 0; i != array.size(); ++i) {
++		const auto item = array[i];
++		const auto number = item.toDouble();
++		if (!item.isDouble()
++			|| !qIsFinite(number)
++			|| number < 1
++			|| number > 0x7FFFFFFF
++			|| double(int(number)) != number) {
++			*error = name + u"["_q + QString::number(i)
++				+ u"] must be an integer in range 1..2147483647."_q;
++			return false;
++		}
++		const auto id = int(number);
++		out->push_back(MTP_int(id));
++		plain->push_back(id);
++	}
++	return true;
++}
++
++void UpdateLocalStoryAlbums(
++		Main::Session *session,
++		int albumId,
++		const std::vector<int> &added,
++		const std::vector<int> &removed) {
++	auto &stories = session->data().stories();
++	const auto peerId = session->userPeerId();
++	for (const auto id : added) {
++		if (const auto maybe = stories.lookup({ peerId, StoryId(id) })) {
++			auto now = (*maybe)->albumIds();
++			if (now.emplace(albumId).second) {
++				(*maybe)->setAlbumIds(std::move(now));
++			}
++		}
++	}
++	for (const auto id : removed) {
++		if (const auto maybe = stories.lookup({ peerId, StoryId(id) })) {
++			auto now = (*maybe)->albumIds();
++			if (now.remove(albumId)) {
++				(*maybe)->setAlbumIds(std::move(now));
++			}
++		}
++	}
++}
++
++void RemoveAlbumFromLocalStories(Main::Session *session, int albumId) {
++	auto &stories = session->data().stories();
++	const auto peerId = session->userPeerId();
++	if (const auto source = stories.source(peerId)) {
++		for (const auto &entry : source->ids) {
++			if (const auto maybe = stories.lookup({ peerId, entry.id })) {
++				auto now = (*maybe)->albumIds();
++				if (now.remove(albumId)) {
++					(*maybe)->setAlbumIds(std::move(now));
++				}
++			}
++		}
++	}
++}
++
++void RunStoryAlbumCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto peer = static_cast<PeerData*>(session->user());
++	struct StoryAlbumState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<StoryAlbumState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	const auto finishOk = [=](const QJsonObject &response) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Ok(response));
++	};
++	const auto startTimeout = [=](const QString &message) {
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishError(message);
++		});
++	};
++	const auto copyAlbumFields = [](
++			QJsonObject &response,
++			const QJsonObject &album) {
++		for (auto i = album.begin(); i != album.end(); ++i) {
++			response.insert(i.key(), i.value());
++		}
++	};
++	if (name == u"get_story_albums"_q) {
++		startTimeout(u"Loading story albums timed out."_q);
++		session->api().request(MTPstories_GetAlbums(
++			peer->input(),
++			MTP_long(0)
++		)).done([=](const MTPstories_Albums &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			auto albums = QJsonArray();
++			auto notModified = false;
++			result.match([&](const MTPDstories_albums &data) {
++				for (const auto &album : data.valbums().v) {
++					albums.append(SerializeStoryAlbum(album));
++				}
++			}, [&](const MTPDstories_albumsNotModified &) {
++				notModified = true;
++			});
++			auto response = QJsonObject();
++			response.insert(u"albums"_q, albums);
++			response.insert(u"count"_q, int(albums.size()));
++			if (notModified) {
++				response.insert(u"not_modified"_q, true);
++			}
++			finishOk(response);
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Failed to load story albums: "_q + failError.type());
++		}).send();
++		return;
++	}
++	if (name == u"get_story_album_stories"_q) {
++		auto albumId = 0;
++		auto offset = 0;
++		auto limit = 50;
++		if (!ParseInt(
++				args,
++				u"album_id"_q,
++				0,
++				1,
++				0x7FFFFFFF,
++				&albumId,
++				&error)
++			|| !ParseInt(
++				args,
++				u"offset"_q,
++				0,
++				0,
++				0x7FFFFFFF,
++				&offset,
++				&error)
++			|| !ParseInt(
++				args,
++				u"limit"_q,
++				50,
++				1,
++				kMaxLimit,
++				&limit,
++				&error)) {
++			finishError(error);
++			return;
++		}
++		startTimeout(u"Loading story album stories timed out."_q);
++		session->api().request(MTPstories_GetAlbumStories(
++			peer->input(),
++			MTP_int(albumId),
++			MTP_int(offset),
++			MTP_int(limit)
++		)).done([=](const MTPstories_Stories &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			const auto &data = result.data();
++			strong->data().processUsers(data.vusers());
++			strong->data().processChats(data.vchats());
++			auto ids = QJsonArray();
++			for (const auto &item : data.vstories().v) {
++				const auto id = item.match([](const auto &story) {
++					return int(story.vid().v);
++				});
++				ids.append(id);
++			}
++			auto response = QJsonObject();
++			response.insert(u"album_id"_q, albumId);
++			response.insert(u"story_ids"_q, ids);
++			response.insert(u"count"_q, int(ids.size()));
++			response.insert(u"total"_q, int(data.vcount().v));
++			if (offset + int(ids.size()) < int(data.vcount().v)) {
++				response.insert(
++					u"next_offset"_q,
++					offset + int(ids.size()));
++			}
++			finishOk(response);
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Failed to load story album stories: "_q
++				+ failError.type());
++		}).send();
++		return;
++	}
++	if (name == u"create_story_album"_q) {
++		const auto titleValue = args.value(u"title"_q);
++		if (!titleValue.isString()
++			|| titleValue.toString().trimmed().isEmpty()) {
++			finishError(
++				u"title is required and must be a non-empty string."_q);
++			return;
++		}
++		const auto title = titleValue.toString().trimmed();
++		if (title.size() > 12) {
++			finishError(u"title must be at most 12 characters."_q);
++			return;
++		}
++		auto ids = QVector<MTPint>();
++		auto plain = std::vector<int>();
++		if (!ParseStoryIdListArg(
++				args,
++				u"story_ids"_q,
++				false,
++				true,
++				&ids,
++				&plain,
++				&error)) {
++			finishError(error);
++			return;
++		}
++		startTimeout(u"Creating story album timed out."_q);
++		session->api().request(MTPstories_CreateAlbum(
++			peer->input(),
++			MTP_string(title),
++			MTP_vector<MTPint>(ids)
++		)).done([=](const MTPStoryAlbum &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			const auto album = SerializeStoryAlbum(result);
++			const auto albumId = int(result.data().valbum_id().v);
++			UpdateLocalStoryAlbums(strong, albumId, plain, {});
++			auto response = QJsonObject();
++			response.insert(u"created"_q, true);
++			copyAlbumFields(response, album);
++			finishOk(response);
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Create story album failed: "_q + failError.type());
++		}).send();
++		return;
++	}
++	if (name == u"update_story_album"_q) {
++		auto albumId = 0;
++		if (!ParseInt(
++				args,
++				u"album_id"_q,
++				0,
++				1,
++				0x7FFFFFFF,
++				&albumId,
++				&error)) {
++			finishError(error);
++			return;
++		}
++		auto hasTitle = false;
++		auto title = QString();
++		const auto titleValue = args.value(u"title"_q);
++		if (!titleValue.isUndefined() && !titleValue.isNull()) {
++			if (!titleValue.isString()
++				|| titleValue.toString().trimmed().isEmpty()) {
++				finishError(u"title must be a non-empty string."_q);
++				return;
++			}
++			title = titleValue.toString().trimmed();
++			if (title.size() > 12) {
++				finishError(u"title must be at most 12 characters."_q);
++				return;
++			}
++			hasTitle = true;
++		}
++		auto addIds = QVector<MTPint>();
++		auto addPlain = std::vector<int>();
++		auto deleteIds = QVector<MTPint>();
++		auto deletePlain = std::vector<int>();
++		auto orderIds = QVector<MTPint>();
++		auto orderPlain = std::vector<int>();
++		if (!ParseStoryIdListArg(
++				args,
++				u"add_story_ids"_q,
++				false,
++				false,
++				&addIds,
++				&addPlain,
++				&error)
++			|| !ParseStoryIdListArg(
++				args,
++				u"delete_story_ids"_q,
++				false,
++				false,
++				&deleteIds,
++				&deletePlain,
++				&error)
++			|| !ParseStoryIdListArg(
++				args,
++				u"order"_q,
++				false,
++				false,
++				&orderIds,
++				&orderPlain,
++				&error)) {
++			finishError(error);
++			return;
++		}
++		if (!hasTitle
++			&& addIds.isEmpty()
++			&& deleteIds.isEmpty()
++			&& orderIds.isEmpty()) {
++			finishError(
++				u"Provide at least one of title, add_story_ids, "
++				u"delete_story_ids or order."_q);
++			return;
++		}
++		using Flag = MTPstories_UpdateAlbum::Flag;
++		auto flags = MTPstories_UpdateAlbum::Flags(0);
++		if (hasTitle) {
++			flags |= Flag::f_title;
++		}
++		if (!deleteIds.isEmpty()) {
++			flags |= Flag::f_delete_stories;
++		}
++		if (!addIds.isEmpty()) {
++			flags |= Flag::f_add_stories;
++		}
++		if (!orderIds.isEmpty()) {
++			flags |= Flag::f_order;
++		}
++		auto titleArg = MTPstring();
++		if (hasTitle) {
++			titleArg = MTP_string(title);
++		}
++		auto deleteArg = MTPVector<MTPint>();
++		if (!deleteIds.isEmpty()) {
++			deleteArg = MTP_vector<MTPint>(deleteIds);
++		}
++		auto addArg = MTPVector<MTPint>();
++		if (!addIds.isEmpty()) {
++			addArg = MTP_vector<MTPint>(addIds);
++		}
++		auto orderArg = MTPVector<MTPint>();
++		if (!orderIds.isEmpty()) {
++			orderArg = MTP_vector<MTPint>(orderIds);
++		}
++		startTimeout(u"Updating story album timed out."_q);
++		session->api().request(MTPstories_UpdateAlbum(
++			MTP_flags(flags),
++			peer->input(),
++			MTP_int(albumId),
++			titleArg,
++			deleteArg,
++			addArg,
++			orderArg
++		)).done([=](const MTPStoryAlbum &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			UpdateLocalStoryAlbums(
++				strong,
++				albumId,
++				addPlain,
++				deletePlain);
++			auto response = QJsonObject();
++			response.insert(u"updated"_q, true);
++			copyAlbumFields(response, SerializeStoryAlbum(result));
++			finishOk(response);
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Update story album failed: "_q + failError.type());
++		}).send();
++		return;
++	}
++	if (name == u"delete_story_album"_q) {
++		auto albumId = 0;
++		if (!ParseInt(
++				args,
++				u"album_id"_q,
++				0,
++				1,
++				0x7FFFFFFF,
++				&albumId,
++				&error)) {
++			finishError(error);
++			return;
++		}
++		startTimeout(u"Deleting story album timed out."_q);
++		session->api().request(MTPstories_DeleteAlbum(
++			peer->input(),
++			MTP_int(albumId)
++		)).done([=](const MTPBool &) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			RemoveAlbumFromLocalStories(strong, albumId);
++			auto response = QJsonObject();
++			response.insert(u"deleted"_q, true);
++			response.insert(u"album_id"_q, albumId);
++			finishOk(response);
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Delete story album failed: "_q + failError.type());
++		}).send();
++		return;
++	}
++	if (name == u"reorder_story_albums"_q) {
++		auto orderIds = QVector<MTPint>();
++		auto orderPlain = std::vector<int>();
++		if (!ParseStoryIdListArg(
++				args,
++				u"order"_q,
++				true,
++				false,
++				&orderIds,
++				&orderPlain,
++				&error)) {
++			finishError(error);
++			return;
++		}
++		startTimeout(u"Reordering story albums timed out."_q);
++		session->api().request(MTPstories_ReorderAlbums(
++			peer->input(),
++			MTP_vector<MTPint>(orderIds)
++		)).done([=](const MTPBool &) {
++			if (state->finished) {
++				return;
++			}
++			auto order = QJsonArray();
++			for (const auto id : orderPlain) {
++				order.append(id);
++			}
++			auto response = QJsonObject();
++			response.insert(u"reordered"_q, true);
++			response.insert(u"order"_q, order);
++			finishOk(response);
++		}).fail([=](const MTP::Error &failError) {
++			finishError(
++				u"Reorder story albums failed: "_q
++				+ failError.type());
++		}).send();
++		return;
++	}
++	finishError(u"Unknown story album command."_q);
++}
++
+ void RunSwitchAccountCommand(
+ 		const QJsonObject &args,
+ 		Callback done) {
+@@ -15804,6 +16340,15 @@ void ExecuteExtendedCommands(
+ 		RunStoryManageCommand(name, args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"get_story_albums"_q
++		|| name == u"get_story_album_stories"_q
++		|| name == u"create_story_album"_q
++		|| name == u"update_story_album"_q
++		|| name == u"delete_story_album"_q
++		|| name == u"reorder_story_albums"_q) {
++		RunStoryAlbumCommand(name, args, std::move(done));
++		return;
++	}
+ 	if (name == u"switch_account"_q) {
+ 		RunSwitchAccountCommand(args, std::move(done));
+ 		return;
+-- 
+2.54.0.windows.1
+

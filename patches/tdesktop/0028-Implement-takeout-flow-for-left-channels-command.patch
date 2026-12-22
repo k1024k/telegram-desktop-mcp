@@ -1,0 +1,228 @@
+From 7ab8efc1964e5a22921bfcec492b3c9cbebc0c62 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Wed, 23 Dec 2026 03:08:01 +0800
+Subject: [PATCH 28/30] Implement takeout flow for left channels command
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 173 ++++++++++++++-----
+ 1 file changed, 130 insertions(+), 43 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 5967eab4c1..d30e626bdb 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -72,6 +72,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_web_page.h"
+ #include "data/stickers/data_stickers.h"
+ #include "data/notify/data_notify_settings.h"
++#include "mtproto/core_types.h"
+ #include "mtproto/mtproto_config.h"
+ #include "mtproto/mtproto_dc_options.h"
+ #include "mtproto/mtproto_response.h"
+@@ -23497,74 +23498,160 @@ void RunGetLeftChannelsCommand(
+ 		base::weak_ptr<Main::Session> session;
+ 		Callback done;
+ 		int offset = 0;
++		uint64 takeoutId = 0;
++		QJsonObject response;
+ 		bool finished = false;
+ 	};
+ 	const auto state = std::make_shared<LeftChannelsState>();
+ 	state->session = base::weak_ptr<Main::Session>(session);
+ 	state->done = std::move(done);
+ 	state->offset = offset;
++	const auto exportDc = MTP::ShiftDcId(0, MTP::kExportDcShift);
+ 	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
+ 		if (state->finished) {
+ 			return;
+ 		}
+ 		state->finished = true;
++		if (state->takeoutId) {
++			if (const auto strong = state->session.get()) {
++				strong->api().request(
++					MTPInvokeWithTakeout<MTPaccount_FinishTakeoutSession>(
++						MTP_long(state->takeoutId),
++						MTPaccount_FinishTakeoutSession(
++							MTP_flags(0)))
++				).toDC(exportDc).send();
++			}
++		}
+ 		state->done(Error(u"Loading left channels timed out."_q));
+ 	});
+-	session->api().request(MTPchannels_GetLeftChannels(
+-		MTP_int(offset)
+-	)).done([=](const MTPmessages_Chats &result) {
++	using InitFlag = MTPaccount_InitTakeoutSession::Flag;
++	auto initFlags = MTPaccount_InitTakeoutSession::Flags(0);
++	initFlags |= InitFlag::f_message_channels;
++	initFlags |= InitFlag::f_message_megagroups;
++	session->api().request(MTPaccount_InitTakeoutSession(
++		MTP_flags(initFlags),
++		MTP_long(0)
++	)).toDC(exportDc).done([=](const MTPaccount_Takeout &result) {
+ 		if (state->finished) {
+ 			return;
+ 		}
+-		state->finished = true;
+ 		const auto strong = state->session.get();
+ 		if (!strong) {
++			state->finished = true;
+ 			state->done(Error(u"Session was closed."_q));
+ 			return;
+ 		}
+-		auto list = QJsonArray();
+-		auto total = 0;
+-		const auto appendChats = [&](const MTPVector<MTPChat> &chats) {
+-			for (const auto &chat : chats.v) {
+-				const auto peer = strong->data().processChat(chat);
+-				auto object = SerializePeerChat(peer);
+-				object.insert(u"about"_q, peer->about());
+-				object.insert(u"verified"_q, peer->isVerified());
+-				object.insert(u"premium"_q, peer->isPremium());
+-				if (const auto ch = peer->asChannel()) {
+-					object.insert(u"broadcast"_q, ch->isBroadcast());
+-					object.insert(u"megagroup"_q, ch->isMegagroup());
+-					object.insert(u"forum"_q, ch->isForum());
+-					object.insert(u"is_public"_q, ch->isPublic());
+-					object.insert(u"am_in"_q, ch->amParticipant());
+-					object.insert(u"am_creator"_q, ch->amCreator());
+-					if (ch->membersCountKnown()) {
++		const auto takeoutId = result.match(
++			[](const MTPDaccount_takeout &data) {
++				return data.vid().v;
++			});
++		state->takeoutId = takeoutId;
++		auto inner = MTPchannels_GetLeftChannels(MTP_int(state->offset));
++		strong->api().request(
++			MTPInvokeWithTakeout<MTPchannels_GetLeftChannels>(
++				MTP_long(takeoutId),
++				inner)
++		).toDC(exportDc).done([=](const MTPmessages_Chats &chats) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			auto list = QJsonArray();
++			auto total = 0;
++			const auto appendChats = [&](const MTPVector<MTPChat> &items) {
++				for (const auto &chat : items.v) {
++					const auto peer = strong->data().processChat(chat);
++					auto object = SerializePeerChat(peer);
++					object.insert(u"about"_q, peer->about());
++					object.insert(u"verified"_q, peer->isVerified());
++					object.insert(u"premium"_q, peer->isPremium());
++					if (const auto ch = peer->asChannel()) {
+ 						object.insert(
+-							u"members_count"_q,
+-							ch->membersCount());
+-					}
+-					auto usernames = QJsonArray();
+-					for (const auto &name : ch->usernames()) {
+-						usernames.append(name);
++							u"broadcast"_q,
++							ch->isBroadcast());
++						object.insert(
++							u"megagroup"_q,
++							ch->isMegagroup());
++						object.insert(u"forum"_q, ch->isForum());
++						object.insert(
++							u"is_public"_q,
++							ch->isPublic());
++						object.insert(
++							u"am_in"_q,
++							ch->amParticipant());
++						object.insert(
++							u"am_creator"_q,
++							ch->amCreator());
++						if (ch->membersCountKnown()) {
++							object.insert(
++								u"members_count"_q,
++								ch->membersCount());
++						}
++						auto usernames = QJsonArray();
++						for (const auto &name : ch->usernames()) {
++							usernames.append(name);
++						}
++						object.insert(u"usernames"_q, usernames);
+ 					}
+-					object.insert(u"usernames"_q, usernames);
++					list.append(object);
+ 				}
+-				list.append(object);
++			};
++			chats.match([&](const MTPDmessages_chats &data) {
++				appendChats(data.vchats());
++				total = int(data.vchats().v.size());
++			}, [&](const MTPDmessages_chatsSlice &data) {
++				appendChats(data.vchats());
++				total = int(data.vcount().v);
++			});
++			state->response.insert(u"channels"_q, list);
++			state->response.insert(u"count"_q, int(list.size()));
++			state->response.insert(u"total"_q, total);
++			state->response.insert(u"offset"_q, state->offset);
++			state->response.insert(u"takeout"_q, true);
++			using FinishFlag = MTPaccount_FinishTakeoutSession::Flag;
++			strong->api().request(
++				MTPInvokeWithTakeout<MTPaccount_FinishTakeoutSession>(
++					MTP_long(takeoutId),
++					MTPaccount_FinishTakeoutSession(
++						MTP_flags(FinishFlag::f_success)))
++			).toDC(exportDc).done([=](const MTPBool &) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				state->done(Ok(state->response));
++			}).fail([=](const MTP::Error &failError) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				state->response.insert(
++					u"finish_error"_q,
++					failError.type());
++				state->done(Ok(state->response));
++			}).send();
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
+ 			}
+-		};
+-		result.match([&](const MTPDmessages_chats &data) {
+-			appendChats(data.vchats());
+-			total = int(data.vchats().v.size());
+-		}, [&](const MTPDmessages_chatsSlice &data) {
+-			appendChats(data.vchats());
+-			total = int(data.vcount().v);
+-		});
+-		auto response = QJsonObject();
+-		response.insert(u"channels"_q, list);
+-		response.insert(u"count"_q, int(list.size()));
+-		response.insert(u"total"_q, total);
+-		response.insert(u"offset"_q, state->offset);
+-		state->done(Ok(response));
++			if (const auto strong = state->session.get()) {
++				strong->api().request(
++					MTPInvokeWithTakeout<MTPaccount_FinishTakeoutSession>(
++						MTP_long(takeoutId),
++						MTPaccount_FinishTakeoutSession(
++							MTP_flags(0)))
++				).toDC(exportDc).send();
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Get left channels failed: "_q
++				+ failError.type()));
++		}).send();
+ 	}).fail([=](const MTP::Error &failError) {
+ 		if (state->finished) {
+ 			return;
+-- 
+2.54.0.windows.1
+
