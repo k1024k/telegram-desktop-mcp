@@ -1,0 +1,27 @@
+# Private / local test environment (never publish)
+/test-tdata-run10/
+/account_cleanup/
+/chat_cleanup/
+/contact_test/
+/stress_test/
+/vsdev-env.json
+/.mcp.json
+/PRIVATE_AI_NOTES.md
+/MCP.md
+/MCP.en.md
+
+# Local tooling and build artifacts
+/scripts/
+/Libraries/
+/tdesktop/
+/ThirdParty
+*.log
+__pycache__/
+*.pyc
+_tmp*
+_tdesktop_full.diff
+
+# Local sidecar state
+sidecar/contact_aliases.json
+sidecar/passkey_soft_state.json
+sidecar/*_state.json

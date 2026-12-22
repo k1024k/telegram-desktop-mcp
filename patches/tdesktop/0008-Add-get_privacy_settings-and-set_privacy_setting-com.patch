@@ -1,0 +1,542 @@
+From f1605a5b45cdbeb6643f4139e2faf968ea636e6a Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Mon, 21 Dec 2026 22:33:36 +0800
+Subject: [PATCH 08/30] Add get_privacy_settings and set_privacy_setting
+ commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 504 +++++++++++++++++++
+ 1 file changed, 504 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 160781f0d9..1a9549dc8b 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -21,6 +21,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "api/api_text_entities.h"
+ #include "api/api_todo_lists.h"
+ #include "api/api_updates.h"
++#include "api/api_user_privacy.h"
+ #include "apiwrap.h"
+ #include "base/basic_types.h"
+ #include "base/random.h"
+@@ -11909,6 +11910,504 @@ void RunGroupAdminCommand(
+ }
+ 
+ 
++[[nodiscard]] QString PrivacyKeyName(Api::UserPrivacy::Key key) {
++	using Key = Api::UserPrivacy::Key;
++	switch (key) {
++	case Key::PhoneNumber: return u"phone_number"_q;
++	case Key::AddedByPhone: return u"added_by_phone"_q;
++	case Key::LastSeen: return u"last_seen"_q;
++	case Key::Calls: return u"calls"_q;
++	case Key::Invites: return u"invites"_q;
++	case Key::CallsPeer2Peer: return u"calls_p2p"_q;
++	case Key::Forwards: return u"forwards"_q;
++	case Key::ProfilePhoto: return u"profile_photo"_q;
++	case Key::Voices: return u"voices"_q;
++	case Key::About: return u"about"_q;
++	case Key::Birthday: return u"birthday"_q;
++	case Key::GiftsAutoSave: return u"gifts_auto_save"_q;
++	case Key::NoPaidMessages: return u"no_paid_messages"_q;
++	case Key::SavedMusic: return u"saved_music"_q;
++	}
++	return QString();
++}
++
++[[nodiscard]] std::optional<Api::UserPrivacy::Key> ParsePrivacyKey(
++		const QString &text) {
++	const auto value = text.trimmed().toLower();
++	using Key = Api::UserPrivacy::Key;
++	if (value == u"phone_number"_q || value == u"phone"_q) {
++		return Key::PhoneNumber;
++	} else if (value == u"added_by_phone"_q) {
++		return Key::AddedByPhone;
++	} else if (value == u"last_seen"_q
++		|| value == u"status_timestamp"_q) {
++		return Key::LastSeen;
++	} else if (value == u"calls"_q || value == u"phone_call"_q) {
++		return Key::Calls;
++	} else if (value == u"invites"_q || value == u"chat_invite"_q) {
++		return Key::Invites;
++	} else if (value == u"calls_p2p"_q
++		|| value == u"calls_peer_to_peer"_q
++		|| value == u"phone_p2p"_q) {
++		return Key::CallsPeer2Peer;
++	} else if (value == u"forwards"_q) {
++		return Key::Forwards;
++	} else if (value == u"profile_photo"_q) {
++		return Key::ProfilePhoto;
++	} else if (value == u"voices"_q || value == u"voice_messages"_q) {
++		return Key::Voices;
++	} else if (value == u"about"_q) {
++		return Key::About;
++	} else if (value == u"birthday"_q) {
++		return Key::Birthday;
++	} else if (value == u"gifts_auto_save"_q) {
++		return Key::GiftsAutoSave;
++	} else if (value == u"no_paid_messages"_q) {
++		return Key::NoPaidMessages;
++	} else if (value == u"saved_music"_q) {
++		return Key::SavedMusic;
++	}
++	return std::nullopt;
++}
++
++[[nodiscard]] MTPInputPrivacyKey PrivacyKeyToInput(
++		Api::UserPrivacy::Key key) {
++	using Key = Api::UserPrivacy::Key;
++	switch (key) {
++	case Key::PhoneNumber: return MTP_inputPrivacyKeyPhoneNumber();
++	case Key::AddedByPhone: return MTP_inputPrivacyKeyAddedByPhone();
++	case Key::LastSeen: return MTP_inputPrivacyKeyStatusTimestamp();
++	case Key::Calls: return MTP_inputPrivacyKeyPhoneCall();
++	case Key::Invites: return MTP_inputPrivacyKeyChatInvite();
++	case Key::CallsPeer2Peer: return MTP_inputPrivacyKeyPhoneP2P();
++	case Key::Forwards: return MTP_inputPrivacyKeyForwards();
++	case Key::ProfilePhoto: return MTP_inputPrivacyKeyProfilePhoto();
++	case Key::Voices: return MTP_inputPrivacyKeyVoiceMessages();
++	case Key::About: return MTP_inputPrivacyKeyAbout();
++	case Key::Birthday: return MTP_inputPrivacyKeyBirthday();
++	case Key::GiftsAutoSave: return MTP_inputPrivacyKeyStarGiftsAutoSave();
++	case Key::NoPaidMessages: return MTP_inputPrivacyKeyNoPaidMessages();
++	case Key::SavedMusic: return MTP_inputPrivacyKeySavedMusic();
++	}
++	return MTP_inputPrivacyKeyStatusTimestamp();
++}
++
++[[nodiscard]] QVector<MTPInputPrivacyRule> PrivacyRuleToInput(
++		const Api::UserPrivacy::Rule &rule) {
++	using Option = Api::UserPrivacy::Option;
++	const auto collectUsers = [](const Api::UserPrivacy::Exceptions &list) {
++		auto result = QVector<MTPInputUser>();
++		result.reserve(list.peers.size());
++		for (const auto &peer : list.peers) {
++			if (const auto user = peer->asUser()) {
++				result.push_back(user->inputUser());
++			}
++		}
++		return result;
++	};
++	auto result = QVector<MTPInputPrivacyRule>();
++	const auto alwaysUsers = collectUsers(rule.always);
++	if (!alwaysUsers.isEmpty()) {
++		result.push_back(MTP_inputPrivacyValueAllowUsers(
++			MTP_vector<MTPInputUser>(alwaysUsers)));
++	}
++	if (rule.always.premiums && rule.option != Option::Everyone) {
++		result.push_back(MTP_inputPrivacyValueAllowPremium());
++	}
++	if (rule.always.miniapps && rule.option != Option::Everyone) {
++		result.push_back(MTP_inputPrivacyValueAllowBots());
++	}
++	const auto neverUsers = collectUsers(rule.never);
++	if (!neverUsers.isEmpty()) {
++		result.push_back(MTP_inputPrivacyValueDisallowUsers(
++			MTP_vector<MTPInputUser>(neverUsers)));
++	}
++	if (rule.never.miniapps && rule.option != Option::Nobody) {
++		result.push_back(MTP_inputPrivacyValueDisallowBots());
++	}
++	switch (rule.option) {
++	case Option::Everyone:
++		result.push_back(MTP_inputPrivacyValueAllowAll());
++		break;
++	case Option::Contacts:
++		result.push_back(MTP_inputPrivacyValueAllowContacts());
++		break;
++	case Option::CloseFriends:
++		result.push_back(MTP_inputPrivacyValueAllowCloseFriends());
++		break;
++	case Option::Nobody:
++		result.push_back(MTP_inputPrivacyValueDisallowAll());
++		break;
++	}
++	return result;
++}
++
++[[nodiscard]] QJsonObject SerializePrivacyRule(
++		const Api::UserPrivacy::Rule &rule) {
++	auto object = QJsonObject();
++	auto option = QString();
++	switch (rule.option) {
++	case Api::UserPrivacy::Option::Everyone:
++		option = u"everyone"_q;
++		break;
++	case Api::UserPrivacy::Option::Contacts:
++		option = u"contacts"_q;
++		break;
++	case Api::UserPrivacy::Option::CloseFriends:
++		option = u"close_friends"_q;
++		break;
++	case Api::UserPrivacy::Option::Nobody:
++		option = u"nobody"_q;
++		break;
++	}
++	object.insert(u"option"_q, option);
++	const auto serializeUsers = [](
++			const std::vector<not_null<PeerData*>> &peers) {
++		auto list = QJsonArray();
++		for (const auto &peer : peers) {
++			if (const auto user = peer->asUser()) {
++				auto item = QJsonObject();
++				item.insert(
++					u"user_id"_q,
++					QString::number(peerToUser(user->id).bare));
++				item.insert(u"name"_q, user->name());
++				if (!user->username().isEmpty()) {
++					item.insert(u"username"_q, user->username());
++				}
++				list.append(item);
++			}
++		}
++		return list;
++	};
++	if (!rule.always.peers.empty()) {
++		object.insert(
++			u"allow_users"_q,
++			serializeUsers(rule.always.peers));
++	}
++	if (!rule.never.peers.empty()) {
++		object.insert(
++			u"exclude_users"_q,
++			serializeUsers(rule.never.peers));
++	}
++	if (rule.always.premiums) {
++		object.insert(u"allow_premiums"_q, true);
++	}
++	if (rule.always.miniapps) {
++		object.insert(u"allow_miniapps"_q, true);
++	}
++	if (rule.never.miniapps) {
++		object.insert(u"exclude_miniapps"_q, true);
++	}
++	return object;
++}
++
++void RunPrivacyCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	if (name == u"get_privacy_settings"_q) {
++		auto keys = std::vector<Api::UserPrivacy::Key>();
++		const auto keyValue = args.value(u"key"_q);
++		if (!keyValue.isUndefined() && !keyValue.isNull()) {
++			if (!keyValue.isString()) {
++				done(Error(u"key must be a string."_q));
++				return;
++			}
++			const auto key = ParsePrivacyKey(keyValue.toString());
++			if (!key) {
++				done(Error(
++					u"Unknown privacy key: "_q + keyValue.toString()
++					+ u". Valid keys: phone_number, added_by_phone, "
++					u"last_seen, calls, invites, calls_p2p, forwards, "
++					u"profile_photo, voices, about, birthday, "
++					u"gifts_auto_save, no_paid_messages, "
++					u"saved_music."_q));
++				return;
++			}
++			keys.push_back(*key);
++		} else {
++			using Key = Api::UserPrivacy::Key;
++			keys = {
++				Key::PhoneNumber,
++				Key::AddedByPhone,
++				Key::LastSeen,
++				Key::Calls,
++				Key::Invites,
++				Key::CallsPeer2Peer,
++				Key::Forwards,
++				Key::ProfilePhoto,
++				Key::Voices,
++				Key::About,
++				Key::Birthday,
++				Key::GiftsAutoSave,
++				Key::NoPaidMessages,
++				Key::SavedMusic,
++			};
++		}
++		struct PrivacyGetState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			std::vector<Api::UserPrivacy::Key> keys;
++			QJsonObject settings;
++			int pending = 0;
++			bool finished = false;
++			QString firstError;
++		};
++		const auto state = std::make_shared<PrivacyGetState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->keys = keys;
++		state->pending = int(keys.size());
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(u"Loading privacy settings timed out."_q));
++		});
++		for (const auto key : keys) {
++			session->api().request(
++				MTPaccount_GetPrivacy(PrivacyKeyToInput(key))
++			).done([=](const MTPaccount_PrivacyRules &result) {
++				if (state->finished) {
++					return;
++				}
++				const auto strong = state->session.get();
++				if (!strong) {
++					state->finished = true;
++					state->done(Error(u"Session was closed."_q));
++					return;
++				}
++				result.match([&](const MTPDaccount_privacyRules &data) {
++					strong->data().processUsers(data.vusers());
++					strong->data().processChats(data.vchats());
++					const auto rule = Api::PrivacyRulesFromTL(
++						data.vrules(),
++						strong->data());
++					state->settings.insert(
++						PrivacyKeyName(key),
++						SerializePrivacyRule(rule));
++				});
++				if (--state->pending == 0) {
++					state->finished = true;
++					auto response = QJsonObject();
++					response.insert(u"settings"_q, state->settings);
++					response.insert(
++						u"count"_q,
++						int(state->settings.size()));
++					if (state->keys.size() == 1) {
++						response.insert(
++							u"key"_q,
++							PrivacyKeyName(state->keys.front()));
++					}
++					state->done(Ok(response));
++				}
++			}).fail([=](const MTP::Error &failError) {
++				if (state->finished) {
++					return;
++				}
++				if (state->firstError.isEmpty()) {
++					state->firstError = failError.type();
++				}
++				if (--state->pending == 0) {
++					state->finished = true;
++					state->done(Error(
++						u"Failed to load privacy settings: "_q
++						+ state->firstError));
++				}
++			}).send();
++		}
++		return;
++	}
++	// set_privacy_setting
++	const auto keyValue = args.value(u"key"_q);
++	if (!keyValue.isString() || keyValue.toString().trimmed().isEmpty()) {
++		done(Error(u"key is required and must be a string."_q));
++		return;
++	}
++	const auto key = ParsePrivacyKey(keyValue.toString());
++	if (!key) {
++		done(Error(
++			u"Unknown privacy key: "_q + keyValue.toString()
++			+ u". Valid keys: phone_number, added_by_phone, "
++			u"last_seen, calls, invites, calls_p2p, forwards, "
++			u"profile_photo, voices, about, birthday, "
++			u"gifts_auto_save, no_paid_messages, saved_music."_q));
++		return;
++	}
++	const auto optionValue = args.value(u"option"_q);
++	if (!optionValue.isString()) {
++		done(Error(
++			u"option is required and must be one of: everyone, "
++			u"contacts, close_friends, nobody."_q));
++		return;
++	}
++	const auto optionText = optionValue.toString().trimmed().toLower();
++	auto option = Api::UserPrivacy::Option::Everyone;
++	if (optionText == u"everyone"_q) {
++		option = Api::UserPrivacy::Option::Everyone;
++	} else if (optionText == u"contacts"_q) {
++		option = Api::UserPrivacy::Option::Contacts;
++	} else if (optionText == u"close_friends"_q
++		|| optionText == u"closefriends"_q) {
++		option = Api::UserPrivacy::Option::CloseFriends;
++	} else if (optionText == u"nobody"_q) {
++		option = Api::UserPrivacy::Option::Nobody;
++	} else {
++		done(Error(
++			u"option must be one of: everyone, contacts, "
++			u"close_friends, nobody."_q));
++		return;
++	}
++	auto allowInputs = QStringList();
++	auto excludeInputs = QStringList();
++	if (!ParseUserListArg(args, u"allow_users"_q, &allowInputs, &error)
++		|| !ParseUserListArg(
++			args,
++			u"exclude_users"_q,
++			&excludeInputs,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto allowPremiums = false;
++	auto allowMiniapps = false;
++	auto excludeMiniapps = false;
++	if (!ParseBool(
++			args,
++			u"allow_premiums"_q,
++			false,
++			&allowPremiums,
++			&error)
++		|| !ParseBool(
++			args,
++			u"allow_miniapps"_q,
++			false,
++			&allowMiniapps,
++			&error)
++		|| !ParseBool(
++			args,
++			u"exclude_miniapps"_q,
++			false,
++			&excludeMiniapps,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	struct PrivacySetState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		Api::UserPrivacy::Key key = Api::UserPrivacy::Key::ProfilePhoto;
++		Api::UserPrivacy::Rule rule;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<PrivacySetState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->key = *key;
++	state->rule.option = option;
++	state->rule.always.premiums = allowPremiums;
++	state->rule.always.miniapps = allowMiniapps;
++	state->rule.never.miniapps = excludeMiniapps;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Saving privacy settings timed out."_q));
++	});
++	const auto sendSave = [=](Main::Session *strong) {
++		if (state->finished) {
++			return;
++		}
++		const auto keyType = PrivacyKeyToInput(state->key).type();
++		strong->api().request(MTPaccount_SetPrivacy(
++			PrivacyKeyToInput(state->key),
++			MTP_vector<MTPInputPrivacyRule>(
++				PrivacyRuleToInput(state->rule))
++		)).done([=](const MTPaccount_PrivacyRules &result) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			const auto strongNow = state->session.get();
++			if (!strongNow) {
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			auto applied = state->rule;
++			result.match([&](const MTPDaccount_privacyRules &data) {
++				strongNow->data().processUsers(data.vusers());
++				strongNow->data().processChats(data.vchats());
++				strongNow->api().userPrivacy().apply(
++					keyType,
++					data.vrules(),
++					true);
++				applied = Api::PrivacyRulesFromTL(
++					data.vrules(),
++					strongNow->data());
++			});
++			auto response = QJsonObject();
++			response.insert(u"updated"_q, true);
++			response.insert(u"key"_q, PrivacyKeyName(state->key));
++			response.insert(
++				u"setting"_q,
++				SerializePrivacyRule(applied));
++			state->done(Ok(response));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Set privacy failed: "_q + failError.type()));
++		}).send();
++	};
++	auto inputs = QStringList();
++	inputs += allowInputs;
++	inputs += excludeInputs;
++	if (inputs.isEmpty()) {
++		sendSave(session);
++		return;
++	}
++	const auto allowCount = int(allowInputs.size());
++	ResolveUsersList(
++		session,
++		inputs,
++		[=](std::vector<not_null<UserData*>> resolved,
++			const QString &resolveError) mutable {
++			if (state->finished) {
++				return;
++			}
++			if (!resolveError.isEmpty()) {
++				state->finished = true;
++				state->done(Error(resolveError));
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			for (auto i = 0; i != int(resolved.size()); ++i) {
++				if (i < allowCount) {
++					state->rule.always.peers.push_back(resolved[i]);
++				} else {
++					state->rule.never.peers.push_back(resolved[i]);
++				}
++			}
++			sendSave(strong);
++		});
++}
++
++
+ } // namespace
+ 
+ void ExecuteExtendedCommands(
+@@ -11964,6 +12463,11 @@ void ExecuteExtendedCommands(
+ 		RunGroupAdminCommand(name, args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"get_privacy_settings"_q
++		|| name == u"set_privacy_setting"_q) {
++		RunPrivacyCommand(name, args, std::move(done));
++		return;
++	}
+ 	if (name == u"edit_message_media"_q) {
+ 		RunEditMediaCommand(name, args, std::move(done));
+ 		return;
+-- 
+2.54.0.windows.1
+

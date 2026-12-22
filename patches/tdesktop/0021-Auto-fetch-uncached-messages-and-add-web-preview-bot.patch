@@ -1,0 +1,802 @@
+From 1425ed4d24b3f0a51fe85e530614ed323553831c Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 17:24:28 +0800
+Subject: [PATCH 21/30] Auto-fetch uncached messages and add web preview, bot
+ info, channel recommendations commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 756 ++++++++++++++++++-
+ 1 file changed, 755 insertions(+), 1 deletion(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 6aec6cd3ff..cb5ee1d800 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -19858,6 +19858,511 @@ void RunGetChatNotifySettingsCommand(
+ 	}).send();
+ }
+ 
++void RunGetWebPagePreviewCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto rawValue = args.value(u"url"_q);
++	if (rawValue.isUndefined() || rawValue.isNull()) {
++		rawValue = args.value(u"text"_q);
++	}
++	if (!rawValue.isString() || rawValue.toString().trimmed().isEmpty()) {
++		done(Error(u"url is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto text = rawValue.toString().trimmed();
++	struct WebPreviewState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString url;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<WebPreviewState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->url = text;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Loading web page preview timed out."_q));
++	});
++	session->api().request(MTPmessages_GetWebPagePreview(
++		MTP_flags(0),
++		MTP_string(text),
++		MTPVector<MTPMessageEntity>()
++	)).done([=](const MTPmessages_WebPagePreview &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		const auto &data = result.data();
++		strong->data().processUsers(data.vusers());
++		strong->data().processChats(data.vchats());
++		auto response = QJsonObject();
++		response.insert(u"url"_q, state->url);
++		response.insert(u"found"_q, false);
++		data.vmedia().match([&](const MTPDmessageMediaWebPage &media) {
++			media.vwebpage().match([&](const MTPDwebPage &page) {
++				response.insert(u"found"_q, true);
++				response.insert(
++					u"id"_q,
++					QString::number(page.vid().v));
++				response.insert(u"page_url"_q, qs(page.vurl()));
++				response.insert(
++					u"display_url"_q,
++					qs(page.vdisplay_url()));
++				const auto type = qs(page.vtype().value_or_empty());
++				if (!type.isEmpty()) {
++					response.insert(u"type"_q, type);
++				}
++				const auto siteName =
++					qs(page.vsite_name().value_or_empty());
++				if (!siteName.isEmpty()) {
++					response.insert(u"site_name"_q, siteName);
++				}
++				const auto title = qs(page.vtitle().value_or_empty());
++				if (!title.isEmpty()) {
++					response.insert(u"title"_q, title);
++				}
++				const auto description =
++					qs(page.vdescription().value_or_empty());
++				if (!description.isEmpty()) {
++					response.insert(u"description"_q, description);
++				}
++				const auto author = qs(page.vauthor().value_or_empty());
++				if (!author.isEmpty()) {
++					response.insert(u"author"_q, author);
++				}
++				if (const auto duration = page.vduration()) {
++					response.insert(u"duration"_q, int(duration->v));
++				}
++				if (page.is_has_large_media()) {
++					response.insert(u"has_large_media"_q, true);
++				}
++				const auto embedUrl =
++					qs(page.vembed_url().value_or_empty());
++				if (!embedUrl.isEmpty()) {
++					response.insert(u"embed_url"_q, embedUrl);
++				}
++				const auto embedType =
++					qs(page.vembed_type().value_or_empty());
++				if (!embedType.isEmpty()) {
++					response.insert(u"embed_type"_q, embedType);
++				}
++				if (const auto photo = page.vphoto()) {
++					const auto parsed = strong->data().processPhoto(*photo);
++					if (!parsed->isNull()) {
++						response.insert(
++							u"photo_id"_q,
++							QString::number(parsed->id));
++						if (parsed->width() > 0) {
++							response.insert(
++								u"photo_width"_q,
++								parsed->width());
++							response.insert(
++								u"photo_height"_q,
++								parsed->height());
++						}
++					}
++				}
++				if (const auto document = page.vdocument()) {
++					const auto parsed =
++						strong->data().processDocument(*document);
++					if (!parsed->isNull()) {
++						response.insert(
++							u"document_id"_q,
++							QString::number(parsed->id));
++						response.insert(
++							u"file_name"_q,
++							parsed->filename());
++						response.insert(
++							u"size"_q,
++							double(parsed->size));
++						response.insert(
++							u"mime"_q,
++							parsed->mimeString());
++					}
++				}
++			}, [&](const MTPDwebPagePending &page) {
++				response.insert(u"found"_q, true);
++				response.insert(u"pending"_q, true);
++				response.insert(
++					u"id"_q,
++					QString::number(page.vid().v));
++				const auto pageUrl =
++					qs(page.vurl().value_or_empty());
++				if (!pageUrl.isEmpty()) {
++					response.insert(u"page_url"_q, pageUrl);
++				}
++				response.insert(u"date"_q, int(page.vdate().v));
++			}, [&](const MTPDwebPageEmpty &page) {
++				response.insert(u"empty"_q, true);
++				const auto pageUrl =
++					qs(page.vurl().value_or_empty());
++				if (!pageUrl.isEmpty()) {
++					response.insert(u"page_url"_q, pageUrl);
++				}
++			}, [&](const MTPDwebPageNotModified &) {
++				response.insert(u"found"_q, true);
++				response.insert(u"not_modified"_q, true);
++			});
++		}, [&](const auto &) {
++		});
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Get web page preview failed: "_q
++				+ failError.type()));
++	}).send();
++}
++
++void RunGetBotInfoCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	auto langCode = QString();
++	const auto langValue = args.value(u"lang_code"_q);
++	if (!langValue.isUndefined() && !langValue.isNull()) {
++		if (!langValue.isString()) {
++			done(Error(u"lang_code must be a string."_q));
++			return;
++		}
++		langCode = langValue.toString().trimmed();
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	const auto user = peer->asUser();
++	if (!user || !user->isBot()) {
++		done(Error(u"Chat is not a bot: "_q + chatValue.toString()));
++		return;
++	}
++	struct BotInfoState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		UserId userId = 0;
++		QString chatId;
++		QString langCode;
++		QString botsName;
++		QString botsAbout;
++		QString botsDescription;
++		QString botsError;
++		bool botsInfoOk = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<BotInfoState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->userId = peerToUser(user->id);
++	state->chatId = QString::number(user->id.value);
++	state->langCode = langCode;
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	const auto finishOk = [=]() {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		const auto userNow =
++			strong->data().userLoaded(state->userId);
++		if (!userNow) {
++			state->done(Error(u"Bot user is no longer available."_q));
++			return;
++		}
++		auto response = QJsonObject();
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(
++			u"user_id"_q,
++			QString::number(state->userId.bare));
++		response.insert(u"title"_q, userNow->name());
++		response.insert(u"name"_q, userNow->name());
++		response.insert(u"username"_q, userNow->username());
++		response.insert(u"verified"_q, userNow->isVerified());
++		response.insert(u"premium"_q, userNow->isPremium());
++		response.insert(u"bot"_q, true);
++		response.insert(u"lang_code"_q, state->langCode);
++		if (state->botsInfoOk) {
++			response.insert(u"bots_info_name"_q, state->botsName);
++			response.insert(u"about"_q, state->botsAbout);
++			response.insert(u"description"_q, state->botsDescription);
++		} else {
++			response.insert(u"about"_q, userNow->about());
++			response.insert(
++				u"description"_q,
++				userNow->botInfo
++					? userNow->botInfo->description
++					: QString());
++			if (!state->botsError.isEmpty()) {
++				response.insert(u"bots_info_error"_q, state->botsError);
++			}
++		}
++		auto commands = QJsonArray();
++		auto menuType = QString(u"default"_q);
++		auto menuText = QString();
++		auto menuUrl = QString();
++		auto privacy = QString();
++		auto hasPreview = false;
++		auto photoId = QString();
++		auto documentId = QString();
++		if (userNow->botInfo) {
++			for (const auto &entry : userNow->botInfo->commands) {
++				auto object = QJsonObject();
++				object.insert(u"command"_q, entry.command);
++				object.insert(u"description"_q, entry.description);
++				if (entry.ephemeral) {
++					object.insert(u"ephemeral"_q, true);
++				}
++				commands.append(object);
++			}
++			menuText = userNow->botInfo->botMenuButtonText;
++			menuUrl = userNow->botInfo->botMenuButtonUrl;
++			if (!menuUrl.isEmpty()) {
++				menuType = u"web_app"_q;
++			} else if (!menuText.isEmpty()) {
++				menuType = u"commands"_q;
++			}
++			privacy = userNow->botInfo->privacyPolicyUrl;
++			hasPreview = userNow->botInfo->hasPreviewMedias;
++			if (userNow->botInfo->photo) {
++				photoId = QString::number(userNow->botInfo->photo->id);
++			}
++			if (userNow->botInfo->document) {
++				documentId =
++					QString::number(userNow->botInfo->document->id);
++			}
++		}
++		auto menu = QJsonObject();
++		menu.insert(u"type"_q, menuType);
++		menu.insert(u"text"_q, menuText);
++		menu.insert(u"url"_q, menuUrl);
++		response.insert(u"commands"_q, commands);
++		response.insert(u"count"_q, int(commands.size()));
++		response.insert(u"menu_button"_q, menu);
++		response.insert(u"privacy_policy_url"_q, privacy);
++		response.insert(u"has_preview_medias"_q, hasPreview);
++		if (!photoId.isEmpty()) {
++			response.insert(u"description_photo_id"_q, photoId);
++		}
++		if (!documentId.isEmpty()) {
++			response.insert(u"description_document_id"_q, documentId);
++		}
++		state->done(Ok(response));
++	};
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finishError(u"Loading bot info timed out."_q);
++	});
++	const auto requestBotsInfo = [=](UserData *userNow) {
++		session->api().request(MTPbots_GetBotInfo(
++			MTP_flags(MTPbots_GetBotInfo::Flag::f_bot),
++			userNow->inputUser(),
++			MTP_string(state->langCode)
++		)).done([=](const MTPbots_BotInfo &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto &data = result.data();
++			state->botsName = qs(data.vname());
++			state->botsAbout = qs(data.vabout());
++			state->botsDescription = qs(data.vdescription());
++			state->botsInfoOk = true;
++			finishOk();
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->botsError = failError.type();
++			finishOk();
++		}).send();
++	};
++	session->api().request(MTPusers_GetFullUser(
++		user->inputUser()
++	)).done([=](const MTPusers_UserFull &result) {
++		if (state->finished) {
++			return;
++		}
++		const auto strong = state->session.get();
++		if (!strong) {
++			finishError(u"Session was closed."_q);
++			return;
++		}
++		const auto &full = result.data();
++		strong->data().processUsers(full.vusers());
++		strong->data().processChats(full.vchats());
++		const auto userAfter =
++			strong->data().userLoaded(state->userId);
++		if (!userAfter) {
++			finishError(u"Bot user is no longer available."_q);
++			return;
++		}
++		const auto info = full.vfull_user().data().vbot_info();
++		if (info) {
++			userAfter->setBotInfo(*info);
++		}
++		requestBotsInfo(userAfter);
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		finishError(
++			u"Get bot info failed: "_q + failError.type());
++	}).send();
++}
++
++void RunGetChannelRecommendationsCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	const auto hasChat = !chatValue.isUndefined() && !chatValue.isNull();
++	auto channel = (ChannelData*)nullptr;
++	if (hasChat) {
++		if (!chatValue.isString()
++			|| chatValue.toString().trimmed().isEmpty()) {
++			done(Error(u"chat must be a non-empty string."_q));
++			return;
++		}
++		const auto peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		channel = peer->asChannel();
++		if (!channel) {
++			done(Error(u"chat must be a channel or supergroup."_q));
++			return;
++		}
++	}
++	struct RecommendationsState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString chatId;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<RecommendationsState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	if (channel) {
++		state->chatId = QString::number(channel->id.value);
++	}
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Loading channel recommendations timed out."_q));
++	});
++	using Flag = MTPchannels_GetChannelRecommendations::Flag;
++	auto input = MTP_inputChannelEmpty();
++	if (channel) {
++		input = channel->inputChannel();
++	}
++	session->api().request(MTPchannels_GetChannelRecommendations(
++		MTP_flags(channel ? Flag::f_channel : Flag(0)),
++		input
++	)).done([=](const MTPmessages_Chats &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto list = QJsonArray();
++		auto total = 0;
++		const auto appendChats = [&](const MTPVector<MTPChat> &chats) {
++			for (const auto &chat : chats.v) {
++				const auto peer = strong->data().processChat(chat);
++				auto object = SerializePeerChat(peer);
++				object.insert(u"about"_q, peer->about());
++				object.insert(u"verified"_q, peer->isVerified());
++				object.insert(u"premium"_q, peer->isPremium());
++				if (const auto ch = peer->asChannel()) {
++					object.insert(u"broadcast"_q, ch->isBroadcast());
++					object.insert(u"megagroup"_q, ch->isMegagroup());
++					object.insert(u"forum"_q, ch->isForum());
++					object.insert(u"is_public"_q, ch->isPublic());
++					object.insert(u"am_in"_q, ch->amParticipant());
++					object.insert(u"am_creator"_q, ch->amCreator());
++				}
++				list.append(object);
++			}
++		};
++		result.match([&](const MTPDmessages_chats &data) {
++			appendChats(data.vchats());
++			total = int(data.vchats().v.size());
++		}, [&](const MTPDmessages_chatsSlice &data) {
++			appendChats(data.vchats());
++			total = int(data.vcount().v);
++		});
++		auto response = QJsonObject();
++		if (!state->chatId.isEmpty()) {
++			response.insert(u"chat_id"_q, state->chatId);
++		}
++		response.insert(u"recommendations"_q, list);
++		response.insert(u"count"_q, int(list.size()));
++		response.insert(u"total"_q, total);
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Get channel recommendations failed: "_q
++				+ failError.type()));
++	}).send();
++}
++
+ void RunLookupAndRepliesCommand(
+ 		const QString &name,
+ 		const QJsonObject &args,
+@@ -19878,6 +20383,12 @@ void RunLookupAndRepliesCommand(
+ 		RunSendStoryReactionCommand(args, std::move(done));
+ 	} else if (name == u"get_chat_notify_settings"_q) {
+ 		RunGetChatNotifySettingsCommand(args, std::move(done));
++	} else if (name == u"get_web_page_preview"_q) {
++		RunGetWebPagePreviewCommand(args, std::move(done));
++	} else if (name == u"get_bot_info"_q) {
++		RunGetBotInfoCommand(args, std::move(done));
++	} else if (name == u"get_channel_recommendations"_q) {
++		RunGetChannelRecommendationsCommand(args, std::move(done));
+ 	}
+ }
+ 
+@@ -19894,7 +20405,10 @@ void ExecuteExtendedCommands(
+ 		|| name == u"check_username"_q
+ 		|| name == u"get_chat_invite_info"_q
+ 		|| name == u"send_story_reaction"_q
+-		|| name == u"get_chat_notify_settings"_q) {
++		|| name == u"get_chat_notify_settings"_q
++		|| name == u"get_web_page_preview"_q
++		|| name == u"get_bot_info"_q
++		|| name == u"get_channel_recommendations"_q) {
+ 		RunLookupAndRepliesCommand(name, args, std::move(done));
+ 		return;
+ 	}
+@@ -33266,7 +33780,247 @@ void ExecuteExtendedCommands(
+ }
+ 
+ 
++namespace {
++
++struct AutoFetchTarget {
++	PeerData *peer = nullptr;
++	int messageId = 0;
++};
++
++[[nodiscard]] bool IsAutoFetchMessageCommand(const QString &name) {
++	return name == u"edit_message"_q
++		|| name == u"edit_caption"_q
++		|| name == u"delete_message"_q
++		|| name == u"forward_message"_q
++		|| name == u"forward_messages_bulk"_q
++		|| name == u"get_messages_by_ids"_q
++		|| name == u"pin_message"_q
++		|| name == u"unpin_message"_q
++		|| name == u"send_reaction"_q
++		|| name == u"remove_reaction"_q
++		|| name == u"get_message_reactions"_q
++		|| name == u"get_media_info"_q
++		|| name == u"send_existing_media"_q
++		|| name == u"download_media"_q
++		|| name == u"translate_message"_q
++		|| name == u"vote_poll"_q
++		|| name == u"get_poll_results"_q
++		|| name == u"close_poll"_q
++		|| name == u"get_poll_voters"_q
++		|| name == u"retract_vote"_q
++		|| name == u"toggle_todo_item"_q
++		|| name == u"click_bot_button"_q
++		|| name == u"edit_message_media"_q;
++}
++
++[[nodiscard]] bool TryAutoFetchMessage(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	if (!IsAutoFetchMessageCommand(name)
++		|| args.value(u"__autofetch_retry"_q).toBool()) {
++		return false;
++	}
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		return false;
++	}
++	const auto parseId = [&](const QString &key, int *value) -> bool {
++		const auto raw = args.value(key);
++		if (!raw.isDouble()) {
++			return false;
++		}
++		const auto number = raw.toDouble();
++		const auto id = int(number);
++		if (!qIsFinite(number)
++			|| double(id) != number
++			|| id < 1
++			|| id > 0x7FFFFFFF) {
++			return false;
++		}
++		*value = id;
++		return true;
++	};
++	const auto parseIds = [&](const QString &key,
++			std::vector<int> *ids) -> bool {
++		const auto raw = args.value(key);
++		if (!raw.isArray()) {
++			return false;
++		}
++		const auto array = raw.toArray();
++		if (array.isEmpty() || array.size() > 100) {
++			return false;
++		}
++		for (const auto &value : array) {
++			const auto number = value.toDouble();
++			const auto id = int(number);
++			if (!value.isDouble()
++				|| !qIsFinite(number)
++				|| double(id) != number
++				|| id < 1
++				|| id > 0x7FFFFFFF) {
++				return false;
++			}
++			ids->push_back(id);
++		}
++		return true;
++	};
++	auto targets = std::vector<AutoFetchTarget>();
++	const auto addTarget = [&](const QString &chatKey, int messageId) {
++		const auto chatValue = args.value(chatKey);
++		if (!chatValue.isString()
++			|| chatValue.toString().trimmed().isEmpty()) {
++			return;
++		}
++		if (const auto peer = FindPeer(session, chatValue.toString())) {
++			targets.push_back({ peer, messageId });
++		}
++	};
++	const auto addMessageIdTarget = [&](const QString &chatKey) {
++		auto id = 0;
++		if (parseId(u"message_id"_q, &id)) {
++			addTarget(chatKey, id);
++		}
++	};
++	if (name == u"forward_message"_q) {
++		addMessageIdTarget(u"from_chat"_q);
++	} else if (name == u"send_existing_media"_q) {
++		const auto fromChat = args.value(u"from_chat"_q);
++		addMessageIdTarget(
++			(fromChat.isString()
++				&& !fromChat.toString().trimmed().isEmpty())
++				? u"from_chat"_q
++				: u"chat"_q);
++	} else if (name == u"forward_messages_bulk"_q
++		|| name == u"get_messages_by_ids"_q) {
++		auto ids = std::vector<int>();
++		if (parseIds(u"message_ids"_q, &ids)) {
++			const auto chatKey = (name == u"forward_messages_bulk"_q)
++				? u"from_chat"_q
++				: u"chat"_q;
++			for (const auto id : ids) {
++				addTarget(chatKey, id);
++			}
++		}
++	} else if (name == u"edit_message_media"_q) {
++		addMessageIdTarget(u"chat"_q);
++		auto mediaId = 0;
++		if (parseId(u"media_message_id"_q, &mediaId)) {
++			const auto mediaChat = args.value(u"media_chat"_q);
++			addTarget(
++				(mediaChat.isString()
++					&& !mediaChat.toString().trimmed().isEmpty())
++					? u"media_chat"_q
++					: u"chat"_q,
++				mediaId);
++		}
++	} else if (name == u"translate_message"_q) {
++		const auto chatValue = args.value(u"chat"_q);
++		if (chatValue.isString()
++			&& !chatValue.toString().trimmed().isEmpty()) {
++			addMessageIdTarget(u"chat"_q);
++		}
++	} else {
++		addMessageIdTarget(u"chat"_q);
++	}
++	auto missing = std::vector<std::pair<PeerData*, std::vector<int>>>();
++	for (const auto &target : targets) {
++		if (!target.peer
++			|| !target.messageId
++			|| FindMessage(session, target.peer, target.messageId)) {
++			continue;
++		}
++		auto i = missing.begin();
++		while (i != missing.end() && i->first != target.peer) {
++			++i;
++		}
++		if (i == missing.end()) {
++			i = missing.emplace(i, target.peer, std::vector<int>());
++		}
++		if (std::find(
++				i->second.begin(),
++				i->second.end(),
++				target.messageId) == i->second.end()) {
++			i->second.push_back(target.messageId);
++		}
++	}
++	if (missing.empty()) {
++		return false;
++	}
++	struct AutoFetchState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString name;
++		QJsonObject args;
++		int pending = 0;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<AutoFetchState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->name = name;
++	state->args = args;
++	state->pending = int(missing.size());
++	const auto finishOne = [=]() {
++		if (state->finished) {
++			return;
++		}
++		if (--state->pending > 0) {
++			return;
++		}
++		state->finished = true;
++		auto retryArgs = state->args;
++		retryArgs.insert(u"__autofetch_retry"_q, true);
++		Execute(state->name, retryArgs, std::move(state->done));
++	};
++	for (const auto &[peer, ids] : missing) {
++		auto input = QVector<MTPInputMessage>();
++		input.reserve(int(ids.size()));
++		for (const auto id : ids) {
++			input.push_back(MTP_inputMessageID(MTP_int(id)));
++		}
++		const auto channel = peer->asChannel();
++		const auto onDone = [=](const MTPmessages_Messages &result) {
++			const auto strong = state->session.get();
++			if (strong) {
++				strong->data().processExistingMessages(channel, result);
++				ApplyFetchedReplyMarkups(strong, result);
++			}
++			finishOne();
++		};
++		const auto onFail = [=](const MTP::Error &) {
++			finishOne();
++		};
++		if (channel) {
++			session->api().request(MTPchannels_GetMessages(
++				channel->inputChannel(),
++				MTP_vector<MTPInputMessage>(input)
++			)).done(onDone).fail(onFail).send();
++		} else {
++			session->api().request(MTPmessages_GetMessages(
++				MTP_vector<MTPInputMessage>(input)
++			)).done(onDone).fail(onFail).send();
++		}
++	}
++	QTimer::singleShot(kFetchTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto retryArgs = state->args;
++		retryArgs.insert(u"__autofetch_retry"_q, true);
++		Execute(state->name, retryArgs, std::move(state->done));
++	});
++	return true;
++}
++
++} // namespace
++
+ void Execute(const QString &name, const QJsonObject &args, Callback done) {
++	if (TryAutoFetchMessage(name, args, done)) {
++		return;
++	}
+ 	if (name == u"get_status"_q) {
+ 		auto &domain = Core::App().domain();
+ 		auto result = QJsonObject();
+-- 
+2.54.0.windows.1
+

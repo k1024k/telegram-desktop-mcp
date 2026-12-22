@@ -1,0 +1,179 @@
+From ec221015518a67382cea51ee39d3ae0640b6b922 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 09:02:46 +0800
+Subject: [PATCH 18/30] Add login email verification commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 142 ++++++++++++++++++-
+ 1 file changed, 141 insertions(+), 1 deletion(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index dced44a0d2..c0386cdc01 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -18504,6 +18504,140 @@ void RunConfirmCloudPasswordEmailCommand(
+ 	}).send();
+ }
+ 
++void RunSendLoginEmailCodeCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto emailValue = args.value(u"email"_q);
++	if (!emailValue.isString()
++		|| emailValue.toString().trimmed().isEmpty()) {
++		done(Error(
++			u"email is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto email = emailValue.toString().trimmed();
++	const auto state = MakeCloudPasswordState(session, std::move(done));
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		FinishCloudPasswordError(
++			state,
++			u"Sending login email code timed out."_q);
++	});
++	session->api().request(MTPaccount_SendVerifyEmailCode(
++		MTP_emailVerifyPurposeLoginChange(),
++		MTP_string(email)
++	)).done([=](const MTPaccount_SentEmailCode &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = QJsonObject();
++		response.insert(u"sent"_q, true);
++		response.insert(u"account_index"_q, state->accountIndex);
++		response.insert(u"email"_q, email);
++		response.insert(u"length"_q, result.data().vlength().v);
++		response.insert(
++			u"email_pattern"_q,
++			qs(result.data().vemail_pattern()));
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		FinishCloudPasswordError(
++			state,
++			u"Send login email code failed: "_q
++				+ failError.type());
++	}).send();
++}
++
++void RunVerifyLoginEmailCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto codeValue = args.value(u"code"_q);
++	if (!codeValue.isString()
++		|| codeValue.toString().trimmed().isEmpty()) {
++		done(Error(
++			u"code is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto code = codeValue.toString().trimmed();
++	const auto state = MakeCloudPasswordState(session, std::move(done));
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		FinishCloudPasswordError(
++			state,
++			u"Verifying login email timed out."_q);
++	});
++	session->api().request(MTPaccount_VerifyEmail(
++		MTP_emailVerifyPurposeLoginChange(),
++		MTP_emailVerificationCode(MTP_string(code))
++	)).done([=](const MTPaccount_EmailVerified &result) {
++		if (state->finished) {
++			return;
++		}
++		auto response = QJsonObject();
++		response.insert(u"verified"_q, true);
++		response.insert(u"relogin_required"_q, false);
++		result.match([&](const MTPDaccount_emailVerified &data) {
++			const auto email = qs(data.vemail());
++			if (!email.isEmpty()) {
++				response.insert(u"email"_q, email);
++			}
++		}, [&](const MTPDaccount_emailVerifiedLogin &data) {
++			response.insert(u"relogin_required"_q, true);
++			const auto email = qs(data.vemail());
++			if (!email.isEmpty()) {
++				response.insert(u"email"_q, email);
++			}
++			data.vsent_code().match([&](const MTPDauth_sentCode &sentData) {
++				sentData.vtype().match([&](
++						const MTPDauth_sentCodeTypeEmailCode &typeData) {
++					response.insert(
++						u"email_pattern"_q,
++						qs(typeData.vemail_pattern()));
++					response.insert(
++						u"code_length"_q,
++						typeData.vlength().v);
++				}, [&](const MTPDauth_sentCodeTypeApp &) {
++				}, [&](const MTPDauth_sentCodeTypeSms &) {
++				}, [&](const MTPDauth_sentCodeTypeCall &) {
++				}, [&](const MTPDauth_sentCodeTypeFlashCall &) {
++				}, [&](const MTPDauth_sentCodeTypeMissedCall &) {
++				}, [&](const MTPDauth_sentCodeTypeFragmentSms &) {
++				}, [&](const MTPDauth_sentCodeTypeFirebaseSms &) {
++				}, [&](const MTPDauth_sentCodeTypeSetUpEmailRequired &) {
++				}, [&](const MTPDauth_sentCodeTypeSmsWord &) {
++				}, [&](const MTPDauth_sentCodeTypeSmsPhrase &) {
++				});
++			}, [&](const MTPDauth_sentCodeSuccess &) {
++			}, [&](const MTPDauth_sentCodePaymentRequired &) {
++			});
++		});
++		ReplyCloudPasswordState(state, std::move(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		if (failError.type() == u"CODE_INVALID"_q) {
++			FinishCloudPasswordError(
++				state,
++				u"Email confirmation code is incorrect."_q);
++		} else {
++			FinishCloudPasswordError(
++				state,
++				u"Verify login email failed: "_q
++					+ failError.type());
++		}
++	}).send();
++}
++
+ void RunCloudPasswordCommand(
+ 		const QString &name,
+ 		const QJsonObject &args,
+@@ -18518,6 +18652,10 @@ void RunCloudPasswordCommand(
+ 		RunSetCloudPasswordEmailCommand(args, std::move(done));
+ 	} else if (name == u"confirm_cloud_password_email"_q) {
+ 		RunConfirmCloudPasswordEmailCommand(args, std::move(done));
++	} else if (name == u"send_login_email_code"_q) {
++		RunSendLoginEmailCodeCommand(args, std::move(done));
++	} else if (name == u"verify_login_email"_q) {
++		RunVerifyLoginEmailCommand(args, std::move(done));
+ 	}
+ }
+ 
+@@ -18529,7 +18667,9 @@ void ExecuteExtendedCommands(
+ 		|| name == u"set_cloud_password"_q
+ 		|| name == u"remove_cloud_password"_q
+ 		|| name == u"set_cloud_password_email"_q
+-		|| name == u"confirm_cloud_password_email"_q) {
++		|| name == u"confirm_cloud_password_email"_q
++		|| name == u"send_login_email_code"_q
++		|| name == u"verify_login_email"_q) {
+ 		RunCloudPasswordCommand(name, args, std::move(done));
+ 		return;
+ 	}
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,767 @@
+From 9090a1b857ea2f86e0ebdc46f42b84e44d6230b5 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Mon, 21 Dec 2026 20:45:40 +0800
+Subject: [PATCH 06/30] Add story edit privacy exceptions and poll solution
+ media
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 629 +++++++++++++------
+ 1 file changed, 442 insertions(+), 187 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 226914a480..a0ed50288a 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -1816,6 +1816,24 @@ void FinishContext(
+ 	return result;
+ }
+ 
++[[nodiscard]] QJsonObject SerializePollMedia(const PollMedia &media) {
++	auto object = QJsonObject();
++	if (media.photo) {
++		object.insert(u"type"_q, u"photo"_q);
++		object.insert(u"photo_id"_q, QString::number(media.photo->id));
++	} else if (media.document) {
++		object.insert(u"type"_q, u"document"_q);
++		object.insert(u"document_id"_q, QString::number(media.document->id));
++	} else if (media.geo) {
++		object.insert(u"type"_q, u"location"_q);
++	} else if (media.webpage) {
++		object.insert(u"type"_q, u"webpage"_q);
++	} else if (!media.url.isEmpty()) {
++		object.insert(u"type"_q, u"url"_q);
++	}
++	return object;
++}
++
+ [[nodiscard]] QJsonObject SerializePollInfo(const PollData *poll) {
+ 	auto object = QJsonObject();
+ 	if (!poll) {
+@@ -1867,6 +1885,17 @@ void FinishContext(
+ 		options.append(item);
+ 	}
+ 	object.insert(u"options"_q, options);
++	object.insert(u"solution"_q, poll->solution.text);
++	if (poll->attachedMedia) {
++		object.insert(
++			u"attached_media"_q,
++			SerializePollMedia(poll->attachedMedia));
++	}
++	if (poll->solutionMedia) {
++		object.insert(
++			u"solution_media"_q,
++			SerializePollMedia(poll->solutionMedia));
++	}
+ 	return object;
+ }
+ 
+@@ -8863,6 +8892,32 @@ void RunBatchContactCommands(
+ 	}
+ }
+ 
++[[nodiscard]] bool ParseUserListArg(
++		const QJsonObject &args,
++		const QString &key,
++		QStringList *out,
++		QString *error) {
++	const auto value = args.value(key);
++	if (value.isUndefined() || value.isNull()) {
++		return true;
++	}
++	if (!value.isArray()) {
++		*error = key + u" must be an array of strings."_q;
++		return false;
++	}
++	const auto array = value.toArray();
++	for (auto i = 0; i != array.size(); ++i) {
++		const auto item = array[i];
++		if (!item.isString() || item.toString().trimmed().isEmpty()) {
++			*error = key + u"["_q + QString::number(i)
++				+ u"] must be a non-empty string."_q;
++			return false;
++		}
++		out->push_back(item.toString().trimmed());
++	}
++	return true;
++}
++
+ void StartStorySend(
+ 		Main::Session *session,
+ 		PeerData *storyPeer,
+@@ -9066,35 +9121,15 @@ void RunStoryCommand(
+ 			return;
+ 		}
+ 	}
+-	const auto parseUserList = [&](
+-			const QString &key,
+-			QStringList *out) -> bool {
+-		const auto value = args.value(key);
+-		if (value.isUndefined() || value.isNull()) {
+-			return true;
+-		}
+-		if (!value.isArray()) {
+-			done(Error(key + u" must be an array of strings."_q));
+-			return false;
+-		}
+-		const auto array = value.toArray();
+-		for (auto i = 0; i != array.size(); ++i) {
+-			const auto item = array[i];
+-			if (!item.isString()
+-				|| item.toString().trimmed().isEmpty()) {
+-				done(Error(
+-					key + u"["_q + QString::number(i)
+-					+ u"] must be a non-empty string."_q));
+-				return false;
+-			}
+-			out->push_back(item.toString().trimmed());
+-		}
+-		return true;
+-	};
+ 	auto allowInputs = QStringList();
+ 	auto excludeInputs = QStringList();
+-	if (!parseUserList(u"allow_users"_q, &allowInputs)
+-		|| !parseUserList(u"exclude_users"_q, &excludeInputs)) {
++	if (!ParseUserListArg(args, u"allow_users"_q, &allowInputs, &error)
++		|| !ParseUserListArg(
++			args,
++			u"exclude_users"_q,
++			&excludeInputs,
++			&error)) {
++		done(Error(error));
+ 		return;
+ 	}
+ 	if (!allowInputs.isEmpty()
+@@ -9694,6 +9729,112 @@ void RunEditMediaCommand(
+ 		finishError(u"Edit media timed out."_q);
+ 	});
+ }
++void StartEditStory(
++		Main::Session *session,
++		PeerData *peer,
++		int storyId,
++		bool hasCaption,
++		const QString &caption,
++		MTPvector<MTPMessageEntity> entities,
++		bool hasPrivacy,
++		const QString &privacyLabel,
++		Api::UserPrivacy::Rule rule,
++		QStringList allowEcho,
++		QStringList excludeEcho,
++		Callback done) {
++	using Flag = MTPstories_EditStory::Flag;
++	const auto flags = (hasCaption ? Flag::f_caption : Flag(0))
++		| (hasPrivacy ? Flag::f_privacy_rules : Flag(0));
++	auto rules = QVector<MTPInputPrivacyRule>();
++	if (hasPrivacy) {
++		rules = Api::StoryPrivacyToInput(
++			not_null<Main::Session*>(session),
++			rule);
++	}
++	struct EditStoryState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		bool finished = false;
++		QString chatId;
++		int storyId = 0;
++		QString privacy;
++		QStringList allowUsers;
++		QStringList excludeUsers;
++		bool hasCaption = false;
++		QString caption;
++	};
++	const auto state = std::make_shared<EditStoryState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->chatId = QString::number(peer->id.value);
++	state->storyId = storyId;
++	state->hasCaption = hasCaption;
++	state->caption = caption;
++	state->privacy = privacyLabel;
++	state->allowUsers = std::move(allowEcho);
++	state->excludeUsers = std::move(excludeEcho);
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	session->api().request(MTPstories_EditStory(
++		MTP_flags(flags),
++		peer->input(),
++		MTP_int(storyId),
++		MTPInputMedia(),
++		MTPVector<MTPMediaArea>(),
++		MTP_string(caption),
++		entities,
++		MTP_vector<MTPInputPrivacyRule>(rules),
++		MTP_inputDocumentEmpty()
++	)).done([=](const MTPUpdates &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		strong->api().applyUpdates(result);
++		auto response = QJsonObject();
++		response.insert(u"edited"_q, true);
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"story_id"_q, state->storyId);
++		if (state->hasCaption) {
++			response.insert(u"caption"_q, state->caption);
++		}
++		if (!state->privacy.isEmpty()) {
++			response.insert(u"privacy"_q, state->privacy);
++		}
++		if (!state->allowUsers.isEmpty()) {
++			auto list = QJsonArray();
++			for (const auto &user : state->allowUsers) {
++				list.append(user);
++			}
++			response.insert(u"allow_users"_q, list);
++		}
++		if (!state->excludeUsers.isEmpty()) {
++			auto list = QJsonArray();
++			for (const auto &user : state->excludeUsers) {
++				list.append(user);
++			}
++			response.insert(u"exclude_users"_q, list);
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		finishError(
++			u"Edit story failed: "_q + failError.type());
++	}).send();
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finishError(u"Editing story timed out."_q);
++	});
++}
++
+ void RunStoryManageCommand(
+ 		const QString &name,
+ 		const QJsonObject &args,
+@@ -9962,10 +10103,11 @@ void RunStoryManageCommand(
+ 		return;
+ 	}
+ 	const auto privacyValue = args.value(u"privacy"_q);
+-	const auto hasPrivacy = !privacyValue.isUndefined()
++	const auto hasPrivacyArg = !privacyValue.isUndefined()
+ 		&& !privacyValue.isNull();
+ 	auto privacyOption = Api::UserPrivacy::Option::Everyone;
+-	if (hasPrivacy) {
++	auto privacyLabel = QString();
++	if (hasPrivacyArg) {
+ 		if (!privacyValue.isString()) {
+ 			done(Error(u"privacy must be a string."_q));
+ 			return;
+@@ -9978,98 +10120,137 @@ void RunStoryManageCommand(
+ 		} else if (privacy == u"close_friends"_q
+ 			|| privacy == u"closefriends"_q) {
+ 			privacyOption = Api::UserPrivacy::Option::CloseFriends;
++		} else if (privacy == u"selected"_q) {
++			privacyOption = Api::UserPrivacy::Option::Nobody;
+ 		} else {
+ 			done(Error(
+ 				u"privacy must be one of: everyone, contacts, "
+-				u"close_friends."_q));
++				u"close_friends, selected."_q));
+ 			return;
+ 		}
++		privacyLabel = privacy;
+ 	}
++	auto allowInputs = QStringList();
++	auto excludeInputs = QStringList();
++	if (!ParseUserListArg(args, u"allow_users"_q, &allowInputs, &error)
++		|| !ParseUserListArg(
++			args,
++			u"exclude_users"_q,
++			&excludeInputs,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	if (!allowInputs.isEmpty()
++		&& privacyOption != Api::UserPrivacy::Option::Nobody) {
++		done(Error(u"allow_users requires privacy=selected."_q));
++		return;
++	}
++	if (!excludeInputs.isEmpty()
++		&& privacyOption == Api::UserPrivacy::Option::Nobody) {
++		done(Error(
++			u"exclude_users is not supported with privacy=selected."_q));
++		return;
++	}
++	if (!excludeInputs.isEmpty()
++		&& privacyOption == Api::UserPrivacy::Option::CloseFriends) {
++		done(Error(
++			u"exclude_users is not supported with "
++			u"privacy=close_friends."_q));
++		return;
++	}
++	const auto hasPrivacy = hasPrivacyArg
++		|| !allowInputs.isEmpty()
++		|| !excludeInputs.isEmpty();
+ 	if (!hasCaption && !hasPrivacy) {
+ 		done(Error(u"Provide at least one of caption or privacy."_q));
+ 		return;
+ 	}
+-	using Flag = MTPstories_EditStory::Flag;
+-	const auto flags = (hasCaption ? Flag::f_caption : Flag(0))
+-		| (hasPrivacy ? Flag::f_privacy_rules : Flag(0));
++	if (privacyLabel.isEmpty() && hasPrivacy) {
++		privacyLabel = u"everyone"_q;
++	}
+ 	auto entities = hasCaption
+ 		? Api::EntitiesToMTP(
+ 			not_null<Main::Session*>(session),
+ 			TextUtilities::ConvertTextTagsToEntities(tags),
+ 			Api::ConvertOption::SkipLocal)
+ 		: MTP_vector<MTPMessageEntity>();
+-	auto rules = QVector<MTPInputPrivacyRule>();
+-	if (hasPrivacy) {
+-		rules = Api::StoryPrivacyToInput(
+-			not_null<Main::Session*>(session),
+-			Api::UserPrivacy::Rule{ .option = privacyOption });
++	auto baseRule = Api::UserPrivacy::Rule{ .option = privacyOption };
++	auto inputs = QStringList();
++	inputs += allowInputs;
++	inputs += excludeInputs;
++	if (inputs.isEmpty()) {
++		StartEditStory(
++			session,
++			peer,
++			storyId,
++			hasCaption,
++			caption,
++			std::move(entities),
++			hasPrivacy,
++			privacyLabel,
++			std::move(baseRule),
++			{},
++			{},
++			std::move(done));
++		return;
+ 	}
+-	struct EditStoryState {
+-		base::weak_ptr<Main::Session> session;
++	const auto allowCount = int(allowInputs.size());
++	struct EditStoryPrivacyState {
+ 		Callback done;
+ 		bool finished = false;
+-		QString chatId;
+-		int storyId = 0;
+-		QString privacy;
+-		bool hasCaption = false;
+-		QString caption;
+ 	};
+-	const auto state = std::make_shared<EditStoryState>();
+-	state->session = base::weak_ptr<Main::Session>(session);
++	const auto state = std::make_shared<EditStoryPrivacyState>();
+ 	state->done = std::move(done);
+-	state->chatId = QString::number(peer->id.value);
+-	state->storyId = storyId;
+-	state->hasCaption = hasCaption;
+-	state->caption = caption;
+-	if (hasPrivacy) {
+-		state->privacy = privacyValue.toString().trimmed().toLower();
+-	}
+-	const auto finishError = [=](const QString &message) {
+-		if (state->finished) {
+-			return;
+-		}
+-		state->finished = true;
+-		state->done(Error(message));
+-	};
+-	session->api().request(MTPstories_EditStory(
+-		MTP_flags(flags),
+-		peer->input(),
+-		MTP_int(storyId),
+-		MTPInputMedia(),
+-		MTPVector<MTPMediaArea>(),
+-		MTP_string(caption),
+-		entities,
+-		MTP_vector<MTPInputPrivacyRule>(rules),
+-		MTP_inputDocumentEmpty()
+-	)).done([=](const MTPUpdates &result) {
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
+ 		if (state->finished) {
+ 			return;
+ 		}
+ 		state->finished = true;
+-		const auto strong = state->session.get();
+-		if (!strong) {
+-			state->done(Error(u"Session was closed."_q));
+-			return;
+-		}
+-		strong->api().applyUpdates(result);
+-		auto response = QJsonObject();
+-		response.insert(u"edited"_q, true);
+-		response.insert(u"chat_id"_q, state->chatId);
+-		response.insert(u"story_id"_q, state->storyId);
+-		if (state->hasCaption) {
+-			response.insert(u"caption"_q, state->caption);
+-		}
+-		if (!state->privacy.isEmpty()) {
+-			response.insert(u"privacy"_q, state->privacy);
+-		}
+-		state->done(Ok(response));
+-	}).fail([=](const MTP::Error &failError) {
+-		finishError(
+-			u"Edit story failed: "_q + failError.type());
+-	}).send();
+-	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
+-		finishError(u"Editing story timed out."_q);
++		state->done(Error(
++			u"Resolving story privacy users timed out."_q));
+ 	});
++	ResolveUsersList(
++		session,
++		inputs,
++		[=](std::vector<not_null<UserData*>> resolved,
++			const QString &resolveError) mutable {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			if (!resolveError.isEmpty()) {
++				state->done(Error(resolveError));
++				return;
++			}
++			auto rule = baseRule;
++			if (privacyOption == Api::UserPrivacy::Option::Nobody) {
++				for (auto i = 0; i != allowCount; ++i) {
++					if (i < int(resolved.size())) {
++						rule.always.peers.push_back(resolved[i]);
++					}
++				}
++			} else {
++				for (auto i = allowCount;
++					i < int(resolved.size());
++					++i) {
++					rule.never.peers.push_back(resolved[i]);
++				}
++			}
++			StartEditStory(
++				session,
++				peer,
++				storyId,
++				hasCaption,
++				caption,
++				std::move(entities),
++				true,
++				privacyLabel,
++				std::move(rule),
++				allowInputs,
++				excludeInputs,
++				std::move(state->done));
++		});
+ }
+ 
+ void RunSwitchAccountCommand(
+@@ -10133,6 +10314,100 @@ void RunSwitchAccountCommand(
+ 	done(Ok(response));
+ }
+ 
++void UploadPollMediaFile(
++		Main::Session *session,
++		PeerData *peer,
++		const QString &path,
++		bool forcePhoto,
++		PollMedia *destination,
++		Fn<void(const QString &)> done) {
++	struct PollMediaUploadState {
++		std::shared_ptr<PollMediaUpload::PollMediaUploader> uploader;
++		std::shared_ptr<PollMediaUpload::PollMediaState> media;
++		QString error;
++		bool finished = false;
++		QTimer *timer = nullptr;
++	};
++	const auto state = std::make_shared<PollMediaUploadState>();
++	state->media = std::make_shared<PollMediaUpload::PollMediaState>();
++	state->uploader =
++		std::make_shared<PollMediaUpload::PollMediaUploader>(
++			PollMediaUpload::PollMediaUploader::Args{
++				.session = not_null<Main::Session*>(session),
++				.peer = not_null<PeerData*>(peer),
++				.showError = [=](const QString &error) {
++					state->error = error;
++				},
++			});
++	auto file = Ui::PreparedFile(path);
++	file.information = FileLoadTask::ReadMediaInformation(
++		path,
++		QByteArray(),
++		Core::MimeTypeForFile(QFileInfo(path)).name());
++	const auto image = file.information
++		? std::get_if<Ui::PreparedFileInformation::Image>(
++			&file.information->media)
++		: nullptr;
++	const auto video = file.information
++		? std::get_if<Ui::PreparedFileInformation::Video>(
++			&file.information->media)
++		: nullptr;
++	if (forcePhoto || image) {
++		if (!image) {
++			done(u"Photo file must be an image."_q);
++			return;
++		}
++		file.type = Ui::PreparedFile::Type::Photo;
++		file.sendLargePhotos = true;
++		state->uploader->startPhotoUpload(state->media, std::move(file));
++	} else if (video) {
++		file.type = Ui::PreparedFile::Type::Video;
++		state->uploader->startVideoUpload(state->media, std::move(file));
++	} else {
++		file.type = Ui::PreparedFile::Type::File;
++		state->uploader->startDocumentUpload(state->media, std::move(file));
++	}
++	state->timer = new QTimer(&Core::App());
++	state->timer->setInterval(150);
++	QObject::connect(
++		state->timer,
++		&QTimer::timeout,
++		state->timer,
++		[=]() mutable {
++			if (state->finished) {
++				return;
++			}
++			if (state->media->uploading) {
++				return;
++			}
++			state->finished = true;
++			state->timer->stop();
++			state->timer->deleteLater();
++			state->timer = nullptr;
++			if (state->media->media.photo
++				|| state->media->media.document) {
++				*destination = state->media->media;
++				done(QString());
++			} else {
++				done(u"Poll media upload failed"_q
++					+ (state->error.isEmpty()
++						? QString()
++						: u": "_q + state->error));
++			}
++		});
++	state->timer->start();
++	QTimer::singleShot(30000, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->timer->stop();
++		state->timer->deleteLater();
++		state->timer = nullptr;
++		done(u"Poll media upload timed out."_q);
++	});
++}
++
+ } // namespace
+ 
+ void ExecuteExtendedCommands(
+@@ -25937,6 +26212,37 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			done(Error(u"solution is only valid when quiz is true."_q));
+ 			return;
+ 		}
++		auto solutionMediaPath = QString();
++		const auto solutionMediaValue = args.value(u"solution_media"_q);
++		if (!solutionMediaValue.isUndefined()
++			&& !solutionMediaValue.isNull()) {
++			if (!solutionMediaValue.isString()
++				|| solutionMediaValue.toString().trimmed().isEmpty()) {
++				done(Error(
++					u"solution_media must be a non-empty string."_q));
++				return;
++			}
++			const auto raw = solutionMediaValue.toString().trimmed();
++			const auto info = QFileInfo(raw);
++			if (!info.exists()) {
++				done(Error(u"File not found: "_q + raw));
++				return;
++			} else if (info.isDir()) {
++				done(Error(
++					u"solution_media is a directory, not a file: "_q
++					+ raw));
++				return;
++			} else if (info.size() <= 0) {
++				done(Error(u"File is empty: "_q + raw));
++				return;
++			}
++			solutionMediaPath = info.absoluteFilePath();
++		}
++		if (!solutionMediaPath.isEmpty() && !quiz) {
++			done(Error(
++				u"solution_media is only valid when quiz is true."_q));
++			return;
++		}
+ 		auto replyToId = 0;
+ 		if (!ParseInt(
+ 				args,
+@@ -26082,6 +26388,12 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 					result.insert(u"sent"_q, true);
+ 					result.insert(u"kind"_q, u"poll"_q);
+ 					result.insert(u"quiz"_q, state->quiz);
++					if (poll->attachedMedia) {
++						result.insert(u"attached_media"_q, true);
++					}
++					if (poll->solutionMedia) {
++						result.insert(u"solution_media"_q, true);
++					}
+ 					if (state->record) {
+ 						result.insert(u"send_id"_q, state->record->id);
+ 						if (state->record->itemId) {
+@@ -26146,6 +26458,12 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 				result.insert(u"confirmed"_q, false);
+ 				result.insert(u"kind"_q, u"poll"_q);
+ 				result.insert(u"quiz"_q, state->quiz);
++				if (poll->attachedMedia) {
++					result.insert(u"attached_media"_q, true);
++				}
++				if (poll->solutionMedia) {
++					result.insert(u"solution_media"_q, true);
++				}
+ 				if (state->record) {
+ 					result.insert(u"send_id"_q, state->record->id);
+ 					if (state->record->itemId) {
+@@ -26161,105 +26479,42 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 				state->done(Ok(result));
+ 			});
+ 			};
++		auto uploadSolutionOrCreate = [=]() mutable {
++			if (solutionMediaPath.isEmpty()) {
++				createPoll();
++				return;
++			}
++			UploadPollMediaFile(
++				session,
++				peer,
++				solutionMediaPath,
++				false,
++				&poll->solutionMedia,
++				[=](const QString &uploadError) mutable {
++					if (!uploadError.isEmpty()) {
++						done(Error(uploadError));
++						return;
++					}
++					createPoll();
++				});
++		};
+ 		if (photoPath.isEmpty()) {
+-			createPoll();
++			uploadSolutionOrCreate();
+ 			return;
+ 		}
+-		struct PollPhotoUploadState {
+-			std::shared_ptr<PollMediaUpload::PollMediaUploader> uploader;
+-			std::shared_ptr<PollMediaUpload::PollMediaState> media;
+-			QString error;
+-			bool finished = false;
+-			QTimer *timer = nullptr;
+-		};
+-		const auto uploadState = std::make_shared<PollPhotoUploadState>();
+-		uploadState->media =
+-			std::make_shared<PollMediaUpload::PollMediaState>();
+-		uploadState->uploader =
+-			std::make_shared<PollMediaUpload::PollMediaUploader>(
+-				PollMediaUpload::PollMediaUploader::Args{
+-					.session = not_null<Main::Session*>(session),
+-					.peer = not_null<PeerData*>(peer),
+-					.showError = [=](const QString &error) {
+-						uploadState->error = error;
+-					},
+-				});
+-		auto pollMediaFile = Ui::PreparedFile(photoPath);
+-		pollMediaFile.information = FileLoadTask::ReadMediaInformation(
++		UploadPollMediaFile(
++			session,
++			peer,
+ 			photoPath,
+-			QByteArray(),
+-			Core::MimeTypeForFile(QFileInfo(photoPath)).name());
+-		const auto pollImage = pollMediaFile.information
+-			? std::get_if<Ui::PreparedFileInformation::Image>(
+-				&pollMediaFile.information->media)
+-			: nullptr;
+-		const auto pollVideo = pollMediaFile.information
+-			? std::get_if<Ui::PreparedFileInformation::Video>(
+-				&pollMediaFile.information->media)
+-			: nullptr;
+-		if (pollMediaForcePhoto) {
+-			if (!pollImage) {
+-				done(Error(u"Photo file must be an image."_q));
+-				return;
+-			}
+-			pollMediaFile.type = Ui::PreparedFile::Type::Photo;
+-			pollMediaFile.sendLargePhotos = true;
+-			uploadState->uploader->startPhotoUpload(
+-				uploadState->media,
+-				std::move(pollMediaFile));
+-		} else if (pollVideo) {
+-			pollMediaFile.type = Ui::PreparedFile::Type::Video;
+-			uploadState->uploader->startVideoUpload(
+-				uploadState->media,
+-				std::move(pollMediaFile));
+-		} else {
+-			pollMediaFile.type = (pollImage
+-				? Ui::PreparedFile::Type::Photo
+-				: Ui::PreparedFile::Type::File);
+-			uploadState->uploader->startDocumentUpload(
+-				uploadState->media,
+-				std::move(pollMediaFile));
+-		}
+-		uploadState->timer = new QTimer(&Core::App());
+-		uploadState->timer->setInterval(150);
+-		QObject::connect(
+-			uploadState->timer,
+-			&QTimer::timeout,
+-			uploadState->timer,
+-			[=]() mutable {
+-				if (uploadState->finished) {
+-					return;
+-				}
+-				if (uploadState->media->uploading) {
++			pollMediaForcePhoto,
++			&poll->attachedMedia,
++			[=](const QString &uploadError) mutable {
++				if (!uploadError.isEmpty()) {
++					done(Error(uploadError));
+ 					return;
+ 				}
+-				uploadState->finished = true;
+-				uploadState->timer->stop();
+-				uploadState->timer->deleteLater();
+-				uploadState->timer = nullptr;
+-				if (uploadState->media->media.photo
+-					|| uploadState->media->media.document) {
+-					poll->attachedMedia = uploadState->media->media;
+-					createPoll();
+-				} else {
+-					done(Error(
+-						u"Poll media upload failed"_q
+-						+ (uploadState->error.isEmpty()
+-							? QString()
+-							: u": "_q + uploadState->error)));
+-				}
++				uploadSolutionOrCreate();
+ 			});
+-		uploadState->timer->start();
+-		QTimer::singleShot(30000, &Core::App(), [=] {
+-			if (uploadState->finished) {
+-				return;
+-			}
+-			uploadState->finished = true;
+-			uploadState->timer->stop();
+-			uploadState->timer->deleteLater();
+-			uploadState->timer = nullptr;
+-			done(Error(u"Poll media upload timed out."_q));
+-		});
+ 	} else if (name == u"vote_poll"_q) {
+ 		auto error = QString();
+ 		const auto session = LookupSession(args, &error);
+-- 
+2.54.0.windows.1
+

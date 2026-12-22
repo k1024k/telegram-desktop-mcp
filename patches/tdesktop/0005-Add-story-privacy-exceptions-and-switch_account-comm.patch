@@ -1,0 +1,511 @@
+From 0454122db3e1a0ec3eba04ddd8ff12228d7cced2 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Mon, 21 Dec 2026 20:17:21 +0800
+Subject: [PATCH 05/30] Add story privacy exceptions and switch_account command
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 420 ++++++++++++++-----
+ 1 file changed, 317 insertions(+), 103 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index d4536f3d10..226914a480 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -8863,6 +8863,140 @@ void RunBatchContactCommands(
+ 	}
+ }
+ 
++void StartStorySend(
++		Main::Session *session,
++		PeerData *storyPeer,
++		const QString &path,
++		const QString &caption,
++		TextWithTags::Tags tags,
++		bool pinned,
++		bool noForwards,
++		int period,
++		const QString &mediaKind,
++		bool hasAudio,
++		Api::UserPrivacy::Rule rule,
++		Callback done) {
++	auto story = Api::StoryToSend{
++		.peer = not_null<PeerData*>(storyPeer),
++	};
++	story.caption = TextWithTags{
++		.text = caption,
++		.tags = std::move(tags),
++	};
++	story.privacy = std::move(rule);
++	story.period = period;
++	story.pinned = pinned;
++	story.noForwards = noForwards;
++	if (mediaKind == u"photo"_q) {
++		story.media = Api::SendStoryPhoto{ .path = path };
++	} else {
++		story.media = Api::SendStoryVideo{
++			.path = path,
++			.hasAudio = hasAudio,
++		};
++	}
++	struct StoryState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		bool finished = false;
++		QString mediaKind;
++		uint64 uploadId = 0;
++		QTimer *timer = nullptr;
++	};
++	const auto state = std::make_shared<StoryState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->mediaKind = mediaKind;
++	const auto stopTimer = [=] {
++		if (state->timer) {
++			state->timer->stop();
++			state->timer->deleteLater();
++			state->timer = nullptr;
++		}
++	};
++	story.sent = [=](StoryId id, TimeId expiresAt) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		stopTimer();
++		auto response = QJsonObject();
++		response.insert(u"sent"_q, true);
++		response.insert(u"kind"_q, u"story"_q);
++		response.insert(u"story_id"_q, double(id));
++		response.insert(u"expires_at"_q, int(expiresAt));
++		response.insert(u"media"_q, state->mediaKind);
++		response.insert(u"pinned"_q, pinned);
++		response.insert(u"no_forwards"_q, noForwards);
++		response.insert(u"period"_q, period);
++		state->done(Ok(response));
++	};
++	story.failed = nullptr;
++	QTimer::singleShot(55000, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		stopTimer();
++		state->done(Error(
++			u"Sending story timed out (the upload may still "
++			u"complete)."_q));
++	});
++	auto beforeUploads = std::set<uint64>();
++	for (const auto &upload : session->api().stories().uploads()) {
++		beforeUploads.insert(upload.id);
++	}
++	session->api().stories().send(std::move(story));
++	for (const auto &upload : session->api().stories().uploads()) {
++		if (upload.peer.get() == storyPeer
++			&& !beforeUploads.contains(upload.id)) {
++			state->uploadId = upload.id;
++			break;
++		}
++	}
++	state->timer = new QTimer(&Core::App());
++	state->timer->setInterval(150);
++	QObject::connect(
++		state->timer,
++		&QTimer::timeout,
++		state->timer,
++		[=] {
++			if (state->finished || !state->uploadId) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				stopTimer();
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			const auto &uploads = strong->api().stories().uploads();
++			const auto i = ranges::find(
++				uploads,
++				state->uploadId,
++				&Api::StoryUpload::id);
++			if (i == end(uploads)) {
++				return;
++			}
++			if (i->error.isEmpty()) {
++				return;
++			}
++			const auto failError = i->error;
++			const auto uploadId = state->uploadId;
++			const auto weakSession = state->session;
++			state->finished = true;
++			stopTimer();
++			state->done(Error(u"Send story failed: "_q + failError));
++			crl::on_main(&Core::App(), [=] {
++				if (const auto strongNow = weakSession.get()) {
++					strongNow->api().stories().remove(uploadId);
++				}
++			});
++		});
++	state->timer->start();
++}
++
+ void RunStoryCommand(
+ 		const QString &name,
+ 		const QJsonObject &args,
+@@ -8923,13 +9057,65 @@ void RunStoryCommand(
+ 		} else if (privacy == u"close_friends"_q
+ 			|| privacy == u"closefriends"_q) {
+ 			privacyOption = Api::UserPrivacy::Option::CloseFriends;
++		} else if (privacy == u"selected"_q) {
++			privacyOption = Api::UserPrivacy::Option::Nobody;
+ 		} else {
+ 			done(Error(
+ 				u"privacy must be one of: everyone, contacts, "
+-				u"close_friends."_q));
++				u"close_friends, selected."_q));
+ 			return;
+ 		}
+ 	}
++	const auto parseUserList = [&](
++			const QString &key,
++			QStringList *out) -> bool {
++		const auto value = args.value(key);
++		if (value.isUndefined() || value.isNull()) {
++			return true;
++		}
++		if (!value.isArray()) {
++			done(Error(key + u" must be an array of strings."_q));
++			return false;
++		}
++		const auto array = value.toArray();
++		for (auto i = 0; i != array.size(); ++i) {
++			const auto item = array[i];
++			if (!item.isString()
++				|| item.toString().trimmed().isEmpty()) {
++				done(Error(
++					key + u"["_q + QString::number(i)
++					+ u"] must be a non-empty string."_q));
++				return false;
++			}
++			out->push_back(item.toString().trimmed());
++		}
++		return true;
++	};
++	auto allowInputs = QStringList();
++	auto excludeInputs = QStringList();
++	if (!parseUserList(u"allow_users"_q, &allowInputs)
++		|| !parseUserList(u"exclude_users"_q, &excludeInputs)) {
++		return;
++	}
++	if (!allowInputs.isEmpty()
++		&& privacyOption != Api::UserPrivacy::Option::Nobody) {
++		done(Error(
++			u"allow_users requires privacy=selected."_q));
++		return;
++	}
++	if (!excludeInputs.isEmpty()
++		&& privacyOption == Api::UserPrivacy::Option::Nobody) {
++		done(Error(
++			u"exclude_users is not supported with privacy=selected."_q));
++		return;
++	}
++	if (!excludeInputs.isEmpty()
++		&& privacyOption == Api::UserPrivacy::Option::CloseFriends) {
++		done(Error(
++			u"exclude_users is not supported with "
++			u"privacy=close_friends."_q));
++		return;
++	}
+ 	auto storyPeer = static_cast<PeerData*>(session->user());
+ 	const auto chatValue = args.value(u"chat"_q);
+ 	if (!chatValue.isUndefined() && !chatValue.isNull()) {
+@@ -8968,20 +9154,8 @@ void RunStoryCommand(
+ 		return;
+ 	}
+ 	const auto fileSize = QFileInfo(path).size();
+-	auto story = Api::StoryToSend{
+-		.peer = not_null<PeerData*>(storyPeer),
+-	};
+-	story.caption = TextWithTags{
+-		.text = caption,
+-		.tags = std::move(tags),
+-	};
+-	story.privacy = Api::UserPrivacy::Rule{
+-		.option = privacyOption,
+-	};
+-	story.period = period;
+-	story.pinned = pinned;
+-	story.noForwards = noForwards;
+ 	auto mediaKind = QString();
++	auto hasAudio = false;
+ 	if (image) {
+ 		if (image->animated) {
+ 			done(Error(
+@@ -8994,7 +9168,6 @@ void RunStoryCommand(
+ 				u"Story photo is too large (maximum is 10 MB)."_q));
+ 			return;
+ 		}
+-		story.media = Api::SendStoryPhoto{ .path = path };
+ 		mediaKind = u"photo"_q;
+ 	} else {
+ 		if (fileSize > Api::kStoryVideoMaxFileSize) {
+@@ -9007,113 +9180,89 @@ void RunStoryCommand(
+ 				u"Story video is too long (maximum is 60 seconds)."_q));
+ 			return;
+ 		}
+-		story.media = Api::SendStoryVideo{
+-			.path = path,
+-			.hasAudio = video->hasAudio,
+-		};
++		hasAudio = video->hasAudio;
+ 		mediaKind = u"video"_q;
+ 	}
+-	struct StoryState {
+-		base::weak_ptr<Main::Session> session;
++	auto baseRule = Api::UserPrivacy::Rule{
++		.option = privacyOption,
++	};
++	if (allowInputs.isEmpty() && excludeInputs.isEmpty()) {
++		StartStorySend(
++			session,
++			storyPeer,
++			path,
++			caption,
++			std::move(tags),
++			pinned,
++			noForwards,
++			period,
++			mediaKind,
++			hasAudio,
++			std::move(baseRule),
++			std::move(done));
++		return;
++	}
++	auto inputs = QStringList();
++	inputs += allowInputs;
++	inputs += excludeInputs;
++	const auto allowCount = int(allowInputs.size());
++	struct StoryPrivacyResolveState {
+ 		Callback done;
+ 		bool finished = false;
+-		QString mediaKind;
+-		uint64 uploadId = 0;
+-		QTimer *timer = nullptr;
+ 	};
+-	const auto state = std::make_shared<StoryState>();
+-	state->session = base::weak_ptr<Main::Session>(session);
++	const auto state = std::make_shared<StoryPrivacyResolveState>();
+ 	state->done = std::move(done);
+-	state->mediaKind = mediaKind;
+-	const auto stopTimer = [=] {
+-		if (state->timer) {
+-			state->timer->stop();
+-			state->timer->deleteLater();
+-			state->timer = nullptr;
+-		}
+-	};
+-	story.sent = [=](StoryId id, TimeId expiresAt) {
+-		if (state->finished) {
+-			return;
+-		}
+-		state->finished = true;
+-		stopTimer();
+-		auto response = QJsonObject();
+-		response.insert(u"sent"_q, true);
+-		response.insert(u"kind"_q, u"story"_q);
+-		response.insert(u"story_id"_q, double(id));
+-		response.insert(u"expires_at"_q, int(expiresAt));
+-		response.insert(u"media"_q, state->mediaKind);
+-		response.insert(u"pinned"_q, pinned);
+-		response.insert(u"no_forwards"_q, noForwards);
+-		response.insert(u"period"_q, period);
+-		state->done(Ok(response));
+-	};
+-	story.failed = nullptr;
+-	QTimer::singleShot(55000, &Core::App(), [=] {
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
+ 		if (state->finished) {
+ 			return;
+ 		}
+ 		state->finished = true;
+-		stopTimer();
+ 		state->done(Error(
+-			u"Sending story timed out (the upload may still "
+-			u"complete)."_q));
++			u"Resolving story privacy users timed out."_q));
+ 	});
+-	auto beforeUploads = std::set<uint64>();
+-	for (const auto &upload : session->api().stories().uploads()) {
+-		beforeUploads.insert(upload.id);
+-	}
+-	session->api().stories().send(std::move(story));
+-	for (const auto &upload : session->api().stories().uploads()) {
+-		if (upload.peer.get() == storyPeer
+-			&& !beforeUploads.contains(upload.id)) {
+-			state->uploadId = upload.id;
+-			break;
+-		}
+-	}
+-	state->timer = new QTimer(&Core::App());
+-	state->timer->setInterval(150);
+-	QObject::connect(
+-		state->timer,
+-		&QTimer::timeout,
+-		state->timer,
+-		[=] {
+-			if (state->finished || !state->uploadId) {
+-				return;
+-			}
+-			const auto strong = state->session.get();
+-			if (!strong) {
+-				state->finished = true;
+-				stopTimer();
+-				state->done(Error(u"Session was closed."_q));
+-				return;
+-			}
+-			const auto &uploads = strong->api().stories().uploads();
+-			const auto i = ranges::find(
+-				uploads,
+-				state->uploadId,
+-				&Api::StoryUpload::id);
+-			if (i == end(uploads)) {
++	ResolveUsersList(
++		session,
++		inputs,
++		[=](std::vector<not_null<UserData*>> resolved,
++			const QString &resolveError) mutable {
++			if (state->finished) {
+ 				return;
+ 			}
+-			if (i->error.isEmpty()) {
++			state->finished = true;
++			if (!resolveError.isEmpty()) {
++				state->done(Error(resolveError));
+ 				return;
+ 			}
+-			const auto failError = i->error;
+-			const auto uploadId = state->uploadId;
+-			const auto weakSession = state->session;
+-			state->finished = true;
+-			stopTimer();
+-			state->done(Error(u"Send story failed: "_q + failError));
+-			crl::on_main(&Core::App(), [=] {
+-				if (const auto strongNow = weakSession.get()) {
+-					strongNow->api().stories().remove(uploadId);
++			auto rule = baseRule;
++			if (privacyOption == Api::UserPrivacy::Option::Nobody) {
++				for (auto i = 0; i != allowCount; ++i) {
++					if (i < int(resolved.size())) {
++						rule.always.peers.push_back(resolved[i]);
++					}
+ 				}
+-			});
++			} else {
++				for (auto i = allowCount;
++					i < int(resolved.size());
++					++i) {
++					rule.never.peers.push_back(resolved[i]);
++				}
++			}
++			StartStorySend(
++				session,
++				storyPeer,
++				path,
++				caption,
++				std::move(tags),
++				pinned,
++				noForwards,
++				period,
++				mediaKind,
++				hasAudio,
++				std::move(rule),
++				std::move(state->done));
+ 		});
+-	state->timer->start();
+ }
++
+ [[nodiscard]] QString MediaSignature(HistoryItem *item) {
+ 	if (!item || !item->media()) {
+ 		return QString();
+@@ -9923,6 +10072,67 @@ void RunStoryManageCommand(
+ 	});
+ }
+ 
++void RunSwitchAccountCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	auto &domain = Core::App().domain();
++	if (!domain.started()) {
++		done(Error(u"Telegram is not started yet."_q));
++		return;
++	}
++	const auto indexValue = args.value(u"account_index"_q);
++	if (indexValue.isUndefined() || indexValue.isNull()) {
++		done(Error(u"account_index is required."_q));
++		return;
++	}
++	auto index = 0;
++	if (!ParseInt(
++			args,
++			u"account_index"_q,
++			0,
++			0,
++			100000,
++			&index,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto target = (Main::Account*)nullptr;
++	for (const auto &entry : domain.accounts()) {
++		if (entry.index == index) {
++			target = entry.account.get();
++			break;
++		}
++	}
++	if (!target) {
++		done(Error(
++			u"Account index "_q + QString::number(index)
++			+ u" not found."_q));
++		return;
++	}
++	const auto session = target->maybeSession();
++	if (!session) {
++		done(Error(
++			u"Account index "_q + QString::number(index)
++			+ u" is not logged in."_q));
++		return;
++	}
++	const auto alreadyActive = (&domain.active() == target);
++	if (!alreadyActive) {
++		domain.activate(not_null<Main::Account*>(target));
++	}
++	const auto user = session->user();
++	auto response = QJsonObject();
++	response.insert(u"switched"_q, !alreadyActive);
++	response.insert(u"already_active"_q, alreadyActive);
++	response.insert(u"active_account_index"_q, index);
++	response.insert(u"user_id"_q, QString::number(user->id.value));
++	response.insert(u"name"_q, user->name());
++	response.insert(u"username"_q, user->username());
++	done(Ok(response));
++}
++
+ } // namespace
+ 
+ void ExecuteExtendedCommands(
+@@ -9961,6 +10171,10 @@ void ExecuteExtendedCommands(
+ 		RunStoryManageCommand(name, args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"switch_account"_q) {
++		RunSwitchAccountCommand(args, std::move(done));
++		return;
++	}
+ 	if (name == u"edit_message_media"_q) {
+ 		RunEditMediaCommand(name, args, std::move(done));
+ 		return;
+-- 
+2.54.0.windows.1
+

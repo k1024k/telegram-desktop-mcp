@@ -1,0 +1,4086 @@
+From 5cd88ecd69fadb2566f092ac49dabca6d0106c62 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 05:43:24 +0800
+Subject: [PATCH 10/30] Add folders, communities, story editing, live event
+ fixes, and user photo download
+
+- control channel: folder rules/pinned/exclude, communities write ops, story music/albums/media_areas, folder chat serialization
+- live events: push admin_changed after promote/demote/rank and member_changed after member add/remove/approve
+- get_story_reactions: fall back to getStoryViewsList for own stories
+- download_user_photo: cache user photos and download album photos by photo_id
+---
+ Telegram/SourceFiles/api/api_stories.cpp     |   19 +-
+ Telegram/SourceFiles/api/api_stories.h       |    2 +
+ Telegram/SourceFiles/control/control_api.cpp | 3674 +++++++++++++++++-
+ 3 files changed, 3597 insertions(+), 98 deletions(-)
+
+diff --git a/Telegram/SourceFiles/api/api_stories.cpp b/Telegram/SourceFiles/api/api_stories.cpp
+index 8ba716b217..d294f748ab 100644
+--- a/Telegram/SourceFiles/api/api_stories.cpp
++++ b/Telegram/SourceFiles/api/api_stories.cpp
+@@ -693,6 +693,15 @@ void Stories::notifyChanges() {
+ void Stories::start(not_null<Upload*> upload) {
+ 	++upload->generation;
+ 	auto &story = upload->story;
++	if (story.music && !upload->music) {
++		upload->uploadingMusic = true;
++		prepareFile(
++			upload,
++			story.music->path,
++			QImage(),
++			&*story.music);
++		return;
++	}
+ 	if (!story.media) {
+ 		if (story.editId) {
+ 			sendRequest(upload, std::nullopt, false);
+@@ -991,7 +1000,10 @@ void Stories::prepared(
+ 	if (!upload) {
+ 		return;
+ 	}
+-	const auto photo = v::is<SendStoryPhoto>(*upload->story.media);
++	const auto music = upload->uploadingMusic;
++	const auto photo = !music
++		&& upload->story.media
++		&& v::is<SendStoryPhoto>(*upload->story.media);
+ 	const auto expected = photo ? SendMediaType::Photo : SendMediaType::File;
+ 	if (!result
+ 		|| (result->type != expected)
+@@ -1220,8 +1232,11 @@ void Stories::sendRequest(
+ 	if (story.editId) {
+ 		using Flag = MTPstories_EditStory::Flag;
+ 		const auto editMusic = upload->music || story.removeMusic;
++		const auto editAreas = media
++			|| story.editAreas
++			|| !areas.v.isEmpty();
+ 		const auto flags = (media ? Flag::f_media : Flag())
+-			| (media ? Flag::f_media_areas : Flag())
++			| (editAreas ? Flag::f_media_areas : Flag())
+ 			| (story.editCaption ? Flag::f_caption : Flag())
+ 			| (story.editPrivacy ? Flag::f_privacy_rules : Flag())
+ 			| (editMusic ? Flag::f_music : Flag());
+diff --git a/Telegram/SourceFiles/api/api_stories.h b/Telegram/SourceFiles/api/api_stories.h
+index 614e7b1228..66178592cf 100644
+--- a/Telegram/SourceFiles/api/api_stories.h
++++ b/Telegram/SourceFiles/api/api_stories.h
+@@ -85,6 +85,7 @@ using SendStoryMedia = std::variant<
+ struct StoryToSend {
+ 	not_null<PeerData*> peer;
+ 	std::optional<SendStoryMedia> media;
++	std::optional<StoryMusicFile> music;
+ 	TextWithTags caption;
+ 	UserPrivacy::Rule privacy;
+ 	std::vector<int> albums;
+@@ -99,6 +100,7 @@ struct StoryToSend {
+ 	bool noForwards = false;
+ 	bool editCaption = false;
+ 	bool editPrivacy = false;
++	bool editAreas = false;
+ 	bool removeMusic = false;
+ 
+ 	Fn<void(StoryId id, TimeId expiresAt)> sent;
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 04330b0ee7..58a32c7f7d 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -9,6 +9,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ 
+ #include "api/api_chat_participants.h"
+ #include "api/api_common.h"
++#include "api/api_communities.h"
+ #include "api/api_editing.h"
+ #include "api/api_invite_links.h"
+ #include "api/api_messages_search.h"
+@@ -55,6 +56,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "data/data_messages.h"
+ #include "data/data_msg_id.h"
+ #include "data/data_peer.h"
++#include "data/data_peer_bot_command.h"
+ #include "data/data_peer_id.h"
+ #include "data/data_photo.h"
+ #include "data/data_photo_media.h"
+@@ -101,8 +103,10 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "storage/storage_account.h"
+ #include "storage/storage_domain.h"
+ #include "ui/chat/attach/attach_prepare.h"
++#include "ui/color_int_conversion.h"
+ #include "ui/item_text_options.h"
+ #include "ui/text/text_entity.h"
++#include "ui/userpic_view.h"
+ 
+ #include <QtCore/QBuffer>
+ #include <QtCore/QCoreApplication>
+@@ -333,11 +337,7 @@ constexpr auto kMaxBulkForward = 100;
+ 	return nullptr;
+ }
+ 
+-[[nodiscard]] QJsonObject SerializeChat(Dialogs::Row *row) {
+-	const auto history = row->history();
+-	if (!history) {
+-		return {};
+-	}
++[[nodiscard]] QJsonObject SerializeChatHistory(not_null<History*> history) {
+ 	const auto peer = history->peer;
+ 	auto object = QJsonObject();
+ 	object.insert(u"chat_id"_q, QString::number(peer->id.value));
+@@ -361,6 +361,14 @@ constexpr auto kMaxBulkForward = 100;
+ 	return object;
+ }
+ 
++[[nodiscard]] QJsonObject SerializeChat(Dialogs::Row *row) {
++	const auto history = row->history();
++	if (!history) {
++		return {};
++	}
++	return SerializeChatHistory(history);
++}
++
+ [[nodiscard]] QJsonObject SerializeMessage(HistoryItem *item) {
+ 	auto object = QJsonObject();
+ 	object.insert(u"message_id"_q, double(item->id.bare));
+@@ -2283,6 +2291,69 @@ public:
+ 		});
+ 	}
+ 
++	void notifyAdminChanged(
++			Main::Session *session,
++			PeerId peerId,
++			UserId userId,
++			const QString &rank,
++			bool rankOnly) {
++		if (!session) {
++			return;
++		}
++		const auto peer = session->data().peer(peerId).get();
++		const auto user = session->data().userLoaded(userId);
++		if (!peer || !user) {
++			return;
++		}
++		auto fields = QJsonObject();
++		fields.insert(u"user_id"_q, QString::number(user->id.value));
++		fields.insert(u"user_name"_q, user->name());
++		fields.insert(u"rank"_q, rank);
++		fields.insert(
++			u"kind"_q,
++			rankOnly ? u"rank"_q : u"rights"_q);
++		pushEvent(
++			session,
++			u"admin_changed"_q,
++			peer,
++			false,
++			fields);
++	}
++
++	void notifyMemberChanged(
++			Main::Session *session,
++			PeerId peerId,
++			int delta,
++			int beforeCount) {
++		if (!session || !delta || beforeCount <= 0) {
++			return;
++		}
++		const auto peer = session->data().peer(peerId).get();
++		const auto channel = peer ? peer->asChannel() : nullptr;
++		if (!channel || !channel->membersCountKnown()) {
++			return;
++		}
++		const auto current = channel->membersCount();
++		if (current != beforeCount) {
++			// Server updates already adjusted the count and
++			// recordMembersChanged emitted the event.
++			return;
++		}
++		const auto next = std::max(1, beforeCount + delta);
++		if (next == current) {
++			return;
++		}
++		auto &sigs = _memberSigs[session];
++		if (sigs.find(peer->id) == sigs.end()) {
++			// Seed the previous signature so recordMembersChanged
++			// treats the change as a real update and emits an event.
++			sigs[peer->id] = QString::number(current)
++				+ u":"_q
++				+ QString::number(channel->adminsCount());
++		}
++		channel->setMembersCount(next);
++	}
++
+ private:
+ 	static constexpr auto kMaxEvents = 2000;
+ 	static constexpr auto kMaxFileLines = 4000;
+@@ -3881,6 +3952,285 @@ void DownloadMediaFile(
+ 		std::move(done));
+ }
+ 
++void DownloadPeerPhotoFile(
++		Main::Session *session,
++		PeerData *peer,
++		const QString &outputPath,
++		bool overwrite,
++		Callback done) {
++	if (!peer->hasUserpic()) {
++		done(Error(u"Chat has no photo."_q));
++		return;
++	}
++	if (outputPath.isEmpty()) {
++		done(Error(u"output_path is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto info = QFileInfo(outputPath);
++	if (!info.isAbsolute()) {
++		done(Error(u"output_path must be an absolute path."_q));
++		return;
++	}
++	if (info.exists() && info.isDir()) {
++		done(Error(
++			u"output_path is a directory, not a file: "_q + outputPath));
++		return;
++	}
++	if (info.exists() && !overwrite) {
++		done(Error(u"File already exists: "_q + outputPath));
++		return;
++	}
++	if (!info.absoluteDir().exists()) {
++		done(Error(
++			u"Output directory does not exist: "_q + info.absolutePath()));
++		return;
++	}
++	const auto target = info.absoluteFilePath();
++	if (info.exists() && !QFile::remove(target)) {
++		done(Error(u"Failed to overwrite existing file: "_q + target));
++		return;
++	}
++	struct PeerPhotoState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString path;
++		QString chatId;
++		QString title;
++		QString photoId;
++		Ui::PeerUserpicView view;
++		QTimer *timer = nullptr;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<PeerPhotoState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->path = target;
++	state->chatId = QString::number(peer->id.value);
++	state->title = peer->name();
++	if (const auto photoId = peer->userpicPhotoId()) {
++		state->photoId = QString::number(photoId);
++	}
++	state->view = peer->createUserpicView();
++	const auto finish = [=](const QImage &image, const QString &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		if (state->timer) {
++			state->timer->stop();
++			state->timer->deleteLater();
++		}
++		// A 1x1 transparent image means CloudImage::setToActive received
++		// an empty image after a failed download.
++		if (image.isNull() || image.width() <= 1 || image.height() <= 1) {
++			QFile::remove(state->path);
++			state->done(Error(
++				failError.isEmpty()
++					? u"Failed to download chat photo."_q
++					: failError));
++			return;
++		}
++		const auto suffix = QFileInfo(state->path).suffix().toLower();
++		const auto format = (suffix == u"png"_q)
++			? QByteArray("PNG")
++			: QByteArray("JPG");
++		if (!image.save(state->path, format.constData(), 92)) {
++			QFile::remove(state->path);
++			state->done(Error(u"Failed to save chat photo."_q));
++			return;
++		}
++		const auto fileInfo = QFileInfo(state->path);
++		auto result = QJsonObject();
++		result.insert(u"chat_id"_q, state->chatId);
++		result.insert(u"title"_q, state->title);
++		if (!state->photoId.isEmpty()) {
++			result.insert(u"photo_id"_q, state->photoId);
++		}
++		result.insert(u"path"_q, state->path);
++		result.insert(u"size"_q, double(fileInfo.size()));
++		result.insert(u"width"_q, image.width());
++		result.insert(u"height"_q, image.height());
++		state->done(Ok(result));
++	};
++	const auto check = [=]() {
++		const auto view = state->view.cloud;
++		if (!view || view->isNull()) {
++			return;
++		}
++		finish(*view, QString());
++	};
++	check();
++	if (state->finished) {
++		return;
++	}
++	state->timer = new QTimer(&Core::App());
++	state->timer->setInterval(120);
++	QObject::connect(
++		state->timer,
++		&QTimer::timeout,
++		state->timer,
++		[=] {
++			if (state->finished) {
++				return;
++			}
++			if (!state->session.get()) {
++				finish(QImage(), u"Session was closed."_q);
++				return;
++			}
++			check();
++		});
++	state->timer->start();
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finish(QImage(), u"Chat photo download timed out."_q);
++	});
++}
++
++void DownloadUserPhotoFile(
++		Main::Session *session,
++		UserData *user,
++		PhotoId photoId,
++		const QString &outputPath,
++		bool overwrite,
++		Callback done) {
++	if (!user) {
++		const auto photo = session->data().photo(photoId);
++		if (photo->isNull()) {
++			done(Error(
++				u"Photo not found in local cache: "_q
++				+ QString::number(photoId)
++				+ u". Call get_user_photos first or pass user."_q));
++			return;
++		}
++		auto identifiers = QJsonObject();
++		identifiers.insert(u"photo_id"_q, QString::number(photoId));
++		DownloadMediaData(
++			session,
++			nullptr,
++			photo.get(),
++			Data::FileOrigin(),
++			std::move(identifiers),
++			u"User photo is not downloadable."_q,
++			outputPath,
++			overwrite,
++			std::move(done));
++		return;
++	}
++	struct UserPhotoState {
++		base::weak_ptr<Main::Session> session;
++		UserData *user = nullptr;
++		PhotoId photoId = 0;
++		QString path;
++		bool overwrite = false;
++		Callback done;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<UserPhotoState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->user = user;
++	state->photoId = photoId;
++	state->path = outputPath;
++	state->overwrite = overwrite;
++	state->done = std::move(done);
++	const auto request = [=](auto &&self, qint64 afterId) -> void {
++		const auto strong = state->session.get();
++		if (!strong) {
++			if (!state->finished) {
++				state->finished = true;
++				state->done(Error(u"Session was closed."_q));
++			}
++			return;
++		}
++		strong->api().request(MTPphotos_GetUserPhotos(
++			state->user->inputUser(),
++			MTP_int(0),
++			MTP_long(afterId),
++			MTP_int(kMaxLimit)
++		)).done([=](const MTPphotos_Photos &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			auto found = (PhotoData*)nullptr;
++			auto total = 0;
++			auto count = 0;
++			auto lastId = qint64(0);
++			const auto process = [&](const MTPVector<MTPPhoto> &list) {
++				for (const auto &single : list.v) {
++					const auto photo = strong->data().processPhoto(single);
++					if (photo->isNull()) {
++						continue;
++					}
++					++count;
++					lastId = qint64(photo->id);
++					if (photo->id == state->photoId) {
++						found = photo.get();
++					}
++				}
++			};
++			result.match([&](const MTPDphotos_photos &data) {
++				strong->data().processUsers(data.vusers());
++				process(data.vphotos());
++				total = int(data.vphotos().v.size());
++			}, [&](const MTPDphotos_photosSlice &data) {
++				strong->data().processUsers(data.vusers());
++				process(data.vphotos());
++				total = int(data.vcount().v);
++			});
++			if (found) {
++				state->finished = true;
++				auto identifiers = QJsonObject();
++				identifiers.insert(
++					u"photo_id"_q,
++					QString::number(state->photoId));
++				identifiers.insert(
++					u"user_id"_q,
++					QString::number(state->user->id.value));
++				DownloadMediaData(
++					strong,
++					nullptr,
++					found,
++					Data::FileOrigin(Data::FileOriginUserPhoto(
++						peerToUser(state->user->id),
++						state->photoId)),
++					std::move(identifiers),
++					u"User photo is not downloadable."_q,
++					state->path,
++					state->overwrite,
++					std::move(state->done));
++				return;
++			}
++			if (lastId > 0 && lastId != afterId && count < total) {
++				self(self, lastId);
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"User photo not found: "_q
++				+ QString::number(state->photoId)));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Failed to load user photos: "_q + failError.type()));
++		}).send();
++	};
++	request(request, qint64(0));
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Loading user photos timed out."_q));
++	});
++}
++
+ [[nodiscard]] QString StoryPrivacyName(Data::StoryPrivacy privacy) {
+ 	switch (privacy) {
+ 	case Data::StoryPrivacy::Public:
+@@ -8935,30 +9285,323 @@ void RunBatchContactCommands(
+ 	return true;
+ }
+ 
+-void StartStorySend(
++struct StoryAreasData {
++	std::vector<Data::UrlArea> urls;
++	std::vector<Data::StoryLocation> locations;
++	std::vector<Data::WeatherArea> weather;
++	std::vector<Data::SuggestedReaction> reactions;
++	std::vector<Data::ChannelPost> channelPosts;
++
++	[[nodiscard]] bool empty() const {
++		return urls.empty()
++			&& locations.empty()
++			&& weather.empty()
++			&& reactions.empty()
++			&& channelPosts.empty();
++	}
++};
++
++[[nodiscard]] bool ParseStoryAreaCoordinates(
++		const QJsonObject &object,
++		Data::StoryArea *area,
++		QString *error) {
++	auto x = 50.;
++	auto y = 50.;
++	auto w = 20.;
++	auto h = 20.;
++	auto rotation = 0.;
++	auto radius = 0.;
++	if (!ParseNumber(object, u"x"_q, 50., 0., 100., &x, error)
++		|| !ParseNumber(object, u"y"_q, 50., 0., 100., &y, error)
++		|| !ParseNumber(object, u"w"_q, 20., 0.1, 100., &w, error)
++		|| !ParseNumber(object, u"h"_q, 20., 0.1, 100., &h, error)
++		|| !ParseNumber(
++			object,
++			u"rotation"_q,
++			0.,
++			-360.,
++			360.,
++			&rotation,
++			error)
++		|| !ParseNumber(object, u"radius"_q, 0., 0., 100., &radius, error)) {
++		return false;
++	}
++	area->geometry = QRectF(
++		(x - w / 2.) / 100.,
++		(y - h / 2.) / 100.,
++		w / 100.,
++		h / 100.);
++	area->rotation = rotation;
++	area->radius = radius;
++	return true;
++}
++
++[[nodiscard]] bool ParseStoryMediaAreas(
+ 		Main::Session *session,
+-		PeerData *storyPeer,
+-		const QString &path,
+-		const QString &caption,
+-		TextWithTags::Tags tags,
+-		bool pinned,
+-		bool noForwards,
+-		int period,
+-		const QString &mediaKind,
+-		bool hasAudio,
+-		Api::UserPrivacy::Rule rule,
+-		Callback done) {
+-	auto story = Api::StoryToSend{
+-		.peer = not_null<PeerData*>(storyPeer),
+-	};
+-	story.caption = TextWithTags{
+-		.text = caption,
+-		.tags = std::move(tags),
++		const QJsonObject &args,
++		StoryAreasData *out,
++		QString *error) {
++	const auto value = args.value(u"media_areas"_q);
++	if (value.isUndefined() || value.isNull()) {
++		return true;
++	}
++	if (!value.isArray()) {
++		*error = u"media_areas must be an array of objects."_q;
++		return false;
++	}
++	const auto array = value.toArray();
++	if (array.size() > 30) {
++		*error = u"media_areas must contain at most 30 areas."_q;
++		return false;
++	}
++	for (auto i = 0; i != array.size(); ++i) {
++		const auto raw = array[i];
++		const auto prefix = u"media_areas["_q
++			+ QString::number(i)
++			+ u"]"_q;
++		if (!raw.isObject()) {
++			*error = prefix + u" must be an object."_q;
++			return false;
++		}
++		const auto object = raw.toObject();
++		const auto typeValue = object.value(u"type"_q);
++		if (!typeValue.isString()) {
++			*error = prefix + u".type must be a string."_q;
++			return false;
++		}
++		const auto type = typeValue.toString().trimmed().toLower();
++		auto area = Data::StoryArea();
++		auto areaError = QString();
++		if (!ParseStoryAreaCoordinates(object, &area, &areaError)) {
++			*error = prefix + u": "_q + areaError;
++			return false;
++		}
++		if (type == u"url"_q) {
++			const auto urlValue = object.value(u"url"_q);
++			if (!urlValue.isString()
++				|| urlValue.toString().trimmed().isEmpty()) {
++				*error = prefix + u".url must be a non-empty string."_q;
++				return false;
++			}
++			out->urls.push_back(Data::UrlArea{
++				.area = area,
++				.url = urlValue.toString().trimmed(),
++			});
++		} else if (type == u"location"_q) {
++			auto latitude = 0.;
++			auto longitude = 0.;
++			if (!ParseNumber(
++					object,
++					u"latitude"_q,
++					0.,
++					-90.,
++					90.,
++					&latitude,
++					&areaError)
++				|| !ParseNumber(
++					object,
++					u"longitude"_q,
++					0.,
++					-180.,
++					180.,
++					&longitude,
++					&areaError)) {
++				*error = prefix + u": "_q + areaError;
++				return false;
++			}
++			const auto point = Data::LocationPoint::FromCoordinates(
++				latitude,
++				longitude);
++			if (!point) {
++				*error = prefix + u": invalid location coordinates."_q;
++				return false;
++			}
++			auto location = Data::StoryLocation{
++				.area = area,
++				.point = *point,
++			};
++			const auto readString = [&](const QString &key, QString *to) {
++				const auto field = object.value(key);
++				if (field.isString()) {
++					*to = field.toString().trimmed();
++				}
++			};
++			readString(u"title"_q, &location.title);
++			readString(u"address"_q, &location.address);
++			readString(u"provider"_q, &location.provider);
++			readString(u"venue_id"_q, &location.venueId);
++			readString(u"venue_type"_q, &location.venueType);
++			readString(u"country_iso2"_q, &location.countryIso2);
++			readString(u"city"_q, &location.city);
++			out->locations.push_back(std::move(location));
++		} else if (type == u"weather"_q) {
++			const auto emojiValue = object.value(u"emoji"_q);
++			if (!emojiValue.isString()
++				|| emojiValue.toString().trimmed().isEmpty()) {
++				*error = prefix + u".emoji must be a non-empty string."_q;
++				return false;
++			}
++			auto temperature = 0.;
++			if (!ParseNumber(
++					object,
++					u"temperature_c"_q,
++					0.,
++					-100.,
++					100.,
++					&temperature,
++					&areaError)) {
++				*error = prefix + u": "_q + areaError;
++				return false;
++			}
++			auto color = 0;
++			if (!ParseInt(
++					object,
++					u"color"_q,
++					0,
++					0,
++					0x7FFFFFFF,
++					&color,
++					&areaError)) {
++				*error = prefix + u": "_q + areaError;
++				return false;
++			}
++			out->weather.push_back(Data::WeatherArea{
++				.area = area,
++				.emoji = emojiValue.toString().trimmed(),
++				.color = Ui::Color32FromSerialized(quint32(color)),
++				.millicelsius = int(temperature * 1000.),
++			});
++		} else if (type == u"reaction"_q) {
++			auto reaction = Data::ReactionId();
++			const auto emojiValue = object.value(u"emoji"_q);
++			const auto customValue = object.value(u"custom_emoji_id"_q);
++			if (emojiValue.isString() && !emojiValue.toString().isEmpty()) {
++				reaction.data = emojiValue.toString();
++				if (reaction.paid()) {
++					*error = prefix
++						+ u": paid reactions are not supported."_q;
++					return false;
++				}
++			} else if (!customValue.isUndefined()
++				&& !customValue.isNull()) {
++				auto documentId = qint64(0);
++				if (customValue.isDouble()) {
++					documentId = qint64(customValue.toDouble());
++				} else if (customValue.isString()) {
++					auto ok = false;
++					documentId = customValue.toString().toLongLong(&ok);
++					if (!ok) {
++						documentId = 0;
++					}
++				}
++				if (documentId <= 0) {
++					*error = prefix
++						+ u".custom_emoji_id must be a positive "
++						u"integer."_q;
++					return false;
++				}
++				reaction.data = DocumentId(quint64(documentId));
++			} else {
++				*error = prefix
++					+ u": emoji or custom_emoji_id is required."_q;
++				return false;
++			}
++			auto flipped = false;
++			auto dark = false;
++			if (!ParseBool(object, u"flipped"_q, false, &flipped, &areaError)
++				|| !ParseBool(
++					object,
++					u"dark"_q,
++					false,
++					&dark,
++					&areaError)) {
++				*error = prefix + u": "_q + areaError;
++				return false;
++			}
++			out->reactions.push_back(Data::SuggestedReaction{
++				.area = area,
++				.reaction = reaction,
++				.flipped = flipped,
++				.dark = dark,
++			});
++		} else if (type == u"channel_post"_q) {
++			const auto chatValue = object.value(u"chat"_q);
++			if (!chatValue.isString()
++				|| chatValue.toString().trimmed().isEmpty()) {
++				*error = prefix + u".chat must be a non-empty string."_q;
++				return false;
++			}
++			const auto postPeer = FindPeer(session, chatValue.toString());
++			if (!postPeer) {
++				*error = prefix
++					+ u": chat not found: "_q
++					+ chatValue.toString();
++				return false;
++			}
++			if (!postPeer->isChannel()) {
++				*error = prefix
++					+ u": channel_post chat must be a channel."_q;
++				return false;
++			}
++			auto messageId = 0;
++			if (!ParseInt(
++					object,
++					u"message_id"_q,
++					0,
++					1,
++					0x7FFFFFFF,
++					&messageId,
++					&areaError)) {
++				*error = prefix + u": "_q + areaError;
++				return false;
++			}
++			out->channelPosts.push_back(Data::ChannelPost{
++				.area = area,
++				.itemId = FullMsgId(postPeer->id, MsgId(messageId)),
++			});
++		} else {
++			*error = prefix
++				+ u".type must be one of: url, location, weather, "
++				u"reaction, channel_post."_q;
++			return false;
++		}
++	}
++	return true;
++}
++
++void StartStorySend(
++		Main::Session *session,
++		PeerData *storyPeer,
++		const QString &path,
++		const QString &caption,
++		TextWithTags::Tags tags,
++		bool pinned,
++		bool noForwards,
++		int period,
++		const QString &mediaKind,
++		bool hasAudio,
++		Api::UserPrivacy::Rule rule,
++		const QString &musicPath,
++		std::vector<int> albums,
++		StoryAreasData areas,
++		Callback done) {
++	auto story = Api::StoryToSend{
++		.peer = not_null<PeerData*>(storyPeer),
++	};
++	story.caption = TextWithTags{
++		.text = caption,
++		.tags = std::move(tags),
+ 	};
+ 	story.privacy = std::move(rule);
+ 	story.period = period;
+ 	story.pinned = pinned;
+ 	story.noForwards = noForwards;
++	story.albums = std::move(albums);
++	story.urls = std::move(areas.urls);
++	story.locations = std::move(areas.locations);
++	story.weather = std::move(areas.weather);
++	story.reactions = std::move(areas.reactions);
++	story.channelPosts = std::move(areas.channelPosts);
+ 	if (mediaKind == u"photo"_q) {
+ 		story.media = Api::SendStoryPhoto{ .path = path };
+ 	} else {
+@@ -8967,6 +9610,9 @@ void StartStorySend(
+ 			.hasAudio = hasAudio,
+ 		};
+ 	}
++	if (!musicPath.isEmpty()) {
++		story.music = Api::StoryMusicFile{ .path = musicPath };
++	}
+ 	struct StoryState {
+ 		base::weak_ptr<Main::Session> session;
+ 		Callback done;
+@@ -9149,6 +9795,70 @@ void RunStoryCommand(
+ 		done(Error(error));
+ 		return;
+ 	}
++	auto musicPath = QString();
++	const auto musicValue = args.value(u"music"_q);
++	if (!musicValue.isUndefined() && !musicValue.isNull()) {
++		if (!musicValue.isString()
++			|| musicValue.toString().trimmed().isEmpty()) {
++			done(Error(u"music must be a non-empty file path string."_q));
++			return;
++		}
++		musicPath = musicValue.toString().trimmed();
++		if (!QFileInfo::exists(musicPath)) {
++			done(Error(u"Music file not found: "_q + musicPath));
++			return;
++		}
++	}
++	auto albums = std::vector<int>();
++	const auto albumsValue = args.value(u"albums"_q);
++	if (!albumsValue.isUndefined() && !albumsValue.isNull()) {
++		if (!albumsValue.isArray()) {
++			done(Error(u"albums must be an array of album ids."_q));
++			return;
++		}
++		const auto albumArray = albumsValue.toArray();
++		if (albumArray.size() > 20) {
++			done(Error(u"albums must contain at most 20 ids."_q));
++			return;
++		}
++		for (auto i = 0; i != albumArray.size(); ++i) {
++			const auto value = albumArray[i];
++			auto albumId = 0;
++			if (value.isDouble()) {
++				const auto number = value.toDouble();
++				if (double(int(number)) != number
++					|| number < 1
++					|| number > 0x7FFFFFFF) {
++					done(Error(
++						u"albums["_q + QString::number(i)
++						+ u"] must be a positive integer."_q));
++					return;
++				}
++				albumId = int(number);
++			} else if (value.isString()) {
++				auto ok = false;
++				const auto parsed = value.toString().toInt(&ok);
++				if (!ok || parsed < 1) {
++					done(Error(
++						u"albums["_q + QString::number(i)
++						+ u"] must be a positive integer."_q));
++					return;
++				}
++				albumId = parsed;
++			} else {
++				done(Error(
++					u"albums["_q + QString::number(i)
++					+ u"] must be a positive integer."_q));
++				return;
++			}
++			albums.push_back(albumId);
++		}
++	}
++	auto areas = StoryAreasData();
++	if (!ParseStoryMediaAreas(session, args, &areas, &error)) {
++		done(Error(error));
++		return;
++	}
+ 	if (!allowInputs.isEmpty()
+ 		&& privacyOption != Api::UserPrivacy::Option::Nobody) {
+ 		done(Error(
+@@ -9251,6 +9961,9 @@ void RunStoryCommand(
+ 			mediaKind,
+ 			hasAudio,
+ 			std::move(baseRule),
++			musicPath,
++			std::move(albums),
++			std::move(areas),
+ 			std::move(done));
+ 		return;
+ 	}
+@@ -9311,6 +10024,9 @@ void RunStoryCommand(
+ 				mediaKind,
+ 				hasAudio,
+ 				std::move(rule),
++				musicPath,
++				std::move(albums),
++				std::move(areas),
+ 				std::move(state->done));
+ 		});
+ }
+@@ -9752,21 +10468,70 @@ void StartEditStory(
+ 		int storyId,
+ 		bool hasCaption,
+ 		const QString &caption,
+-		MTPvector<MTPMessageEntity> entities,
++		TextWithTags::Tags tags,
+ 		bool hasPrivacy,
+ 		const QString &privacyLabel,
+ 		Api::UserPrivacy::Rule rule,
+ 		QStringList allowEcho,
+ 		QStringList excludeEcho,
++		std::optional<Api::SendStoryMedia> media,
++		const QString &musicPath,
++		bool removeMusic,
++		bool hasAreas,
++		StoryAreasData areas,
+ 		Callback done) {
+-	using Flag = MTPstories_EditStory::Flag;
+-	const auto flags = (hasCaption ? Flag::f_caption : Flag(0))
+-		| (hasPrivacy ? Flag::f_privacy_rules : Flag(0));
+-	auto rules = QVector<MTPInputPrivacyRule>();
+-	if (hasPrivacy) {
+-		rules = Api::StoryPrivacyToInput(
+-			not_null<Main::Session*>(session),
+-			rule);
++	auto story = Api::StoryToSend{
++		.peer = not_null<PeerData*>(peer),
++	};
++	story.editId = storyId;
++	story.caption = TextWithTags{
++		.text = caption,
++		.tags = std::move(tags),
++	};
++	story.privacy = std::move(rule);
++	story.editCaption = hasCaption;
++	story.editPrivacy = hasPrivacy;
++	story.editAreas = hasAreas;
++	story.removeMusic = removeMusic;
++	if (!musicPath.isEmpty()) {
++		story.music = Api::StoryMusicFile{ .path = musicPath };
++	}
++	story.urls = std::move(areas.urls);
++	story.locations = std::move(areas.locations);
++	story.weather = std::move(areas.weather);
++	story.reactions = std::move(areas.reactions);
++	story.channelPosts = std::move(areas.channelPosts);
++	auto mediaKind = QString();
++	if (media) {
++		if (const auto photo = std::get_if<Api::SendStoryPhoto>(&*media)) {
++			mediaKind = u"photo"_q;
++			story.media = std::move(*photo);
++		} else if (const auto video = std::get_if<Api::SendStoryVideo>(
++				&*media)) {
++			mediaKind = u"video"_q;
++			story.media = std::move(*video);
++		}
++	}
++	if (hasAreas && !story.media) {
++		if (const auto maybeStory = session->data().stories().lookup({
++				peer->id,
++				StoryId(storyId),
++			})) {
++			const auto &existing = **maybeStory;
++			if (const auto photo = existing.photo()) {
++				story.media = Api::SendStoryRepost{
++					.peer = not_null<PeerData*>(peer),
++					.id = StoryId(storyId),
++					.photo = photo,
++				};
++			} else if (const auto document = existing.document()) {
++				story.media = Api::SendStoryRepost{
++					.peer = not_null<PeerData*>(peer),
++					.id = StoryId(storyId),
++					.document = document,
++				};
++			}
++		}
+ 	}
+ 	struct EditStoryState {
+ 		base::weak_ptr<Main::Session> session;
+@@ -9779,6 +10544,13 @@ void StartEditStory(
+ 		QStringList excludeUsers;
+ 		bool hasCaption = false;
+ 		QString caption;
++		QString mediaKind;
++		bool hasMusic = false;
++		bool removeMusic = false;
++		bool hasAreas = false;
++		int areasCount = 0;
++		uint64 uploadId = 0;
++		QTimer *timer = nullptr;
+ 	};
+ 	const auto state = std::make_shared<EditStoryState>();
+ 	state->session = base::weak_ptr<Main::Session>(session);
+@@ -9790,34 +10562,29 @@ void StartEditStory(
+ 	state->privacy = privacyLabel;
+ 	state->allowUsers = std::move(allowEcho);
+ 	state->excludeUsers = std::move(excludeEcho);
+-	const auto finishError = [=](const QString &message) {
+-		if (state->finished) {
+-			return;
++	state->mediaKind = mediaKind;
++	state->hasMusic = !musicPath.isEmpty();
++	state->removeMusic = removeMusic;
++	state->hasAreas = hasAreas;
++	state->areasCount = int(
++		story.urls.size()
++		+ story.locations.size()
++		+ story.weather.size()
++		+ story.reactions.size()
++		+ story.channelPosts.size());
++	const auto stopTimer = [=] {
++		if (state->timer) {
++			state->timer->stop();
++			state->timer->deleteLater();
++			state->timer = nullptr;
+ 		}
+-		state->finished = true;
+-		state->done(Error(message));
+ 	};
+-	session->api().request(MTPstories_EditStory(
+-		MTP_flags(flags),
+-		peer->input(),
+-		MTP_int(storyId),
+-		MTPInputMedia(),
+-		MTPVector<MTPMediaArea>(),
+-		MTP_string(caption),
+-		entities,
+-		MTP_vector<MTPInputPrivacyRule>(rules),
+-		MTP_inputDocumentEmpty()
+-	)).done([=](const MTPUpdates &result) {
++	story.sent = [=](StoryId id, TimeId expiresAt) {
+ 		if (state->finished) {
+ 			return;
+ 		}
+ 		state->finished = true;
+-		const auto strong = state->session.get();
+-		if (!strong) {
+-			state->done(Error(u"Session was closed."_q));
+-			return;
+-		}
+-		strong->api().applyUpdates(result);
++		stopTimer();
+ 		auto response = QJsonObject();
+ 		response.insert(u"edited"_q, true);
+ 		response.insert(u"chat_id"_q, state->chatId);
+@@ -9842,13 +10609,90 @@ void StartEditStory(
+ 			}
+ 			response.insert(u"exclude_users"_q, list);
+ 		}
++		if (!state->mediaKind.isEmpty()) {
++			response.insert(u"media"_q, state->mediaKind);
++		}
++		if (state->hasMusic) {
++			response.insert(u"music"_q, true);
++		}
++		if (state->removeMusic) {
++			response.insert(u"music_removed"_q, true);
++		}
++		if (state->hasAreas) {
++			response.insert(u"media_areas_count"_q, state->areasCount);
++		}
+ 		state->done(Ok(response));
+-	}).fail([=](const MTP::Error &failError) {
+-		finishError(
+-			u"Edit story failed: "_q + failError.type());
+-	}).send();
+-	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
+-		finishError(u"Editing story timed out."_q);
++	};
++	story.failed = nullptr;
++	auto beforeUploads = std::set<uint64>();
++	for (const auto &upload : session->api().stories().uploads()) {
++		beforeUploads.insert(upload.id);
++	}
++	session->api().stories().send(std::move(story));
++	for (const auto &upload : session->api().stories().uploads()) {
++		if (upload.peer.get() == peer
++			&& !beforeUploads.contains(upload.id)) {
++			state->uploadId = upload.id;
++			break;
++		}
++	}
++	state->timer = new QTimer(&Core::App());
++	state->timer->setInterval(150);
++	QObject::connect(
++		state->timer,
++		&QTimer::timeout,
++		state->timer,
++		[=] {
++			if (state->finished || !state->uploadId) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				stopTimer();
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			const auto &uploads = strong->api().stories().uploads();
++			const auto i = ranges::find(
++				uploads,
++				state->uploadId,
++				&Api::StoryUpload::id);
++			if (i == end(uploads)) {
++				return;
++			}
++			if (i->error.isEmpty()) {
++				return;
++			}
++			const auto failError = i->error;
++			const auto uploadId = state->uploadId;
++			const auto weakSession = state->session;
++			state->finished = true;
++			stopTimer();
++			state->done(Error(u"Edit story failed: "_q + failError));
++			crl::on_main(&Core::App(), [=] {
++				if (const auto strongNow = weakSession.get()) {
++					strongNow->api().stories().remove(uploadId);
++				}
++			});
++		});
++	state->timer->start();
++	QTimer::singleShot(46000, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		stopTimer();
++		const auto uploadId = state->uploadId;
++		const auto weakSession = state->session;
++		state->done(Error(u"Editing story timed out."_q));
++		if (uploadId) {
++			crl::on_main(&Core::App(), [=] {
++				if (const auto strongNow = weakSession.get()) {
++					strongNow->api().stories().remove(uploadId);
++				}
++			});
++		}
+ 	});
+ }
+ 
+@@ -10179,22 +11023,134 @@ void RunStoryManageCommand(
+ 	const auto hasPrivacy = hasPrivacyArg
+ 		|| !allowInputs.isEmpty()
+ 		|| !excludeInputs.isEmpty();
+-	if (!hasCaption && !hasPrivacy) {
+-		done(Error(u"Provide at least one of caption or privacy."_q));
+-		return;
+-	}
+-	if (privacyLabel.isEmpty() && hasPrivacy) {
+-		privacyLabel = u"everyone"_q;
+-	}
+-	auto entities = hasCaption
+-		? Api::EntitiesToMTP(
+-			not_null<Main::Session*>(session),
+-			TextUtilities::ConvertTextTagsToEntities(tags),
+-			Api::ConvertOption::SkipLocal)
+-		: MTP_vector<MTPMessageEntity>();
+-	auto baseRule = Api::UserPrivacy::Rule{ .option = privacyOption };
+-	auto inputs = QStringList();
+-	inputs += allowInputs;
++	auto filePath = QString();
++	auto mediaKind = QString();
++	auto media = std::optional<Api::SendStoryMedia>();
++	const auto filePathValue = args.value(u"file_path"_q);
++	if (!filePathValue.isUndefined() && !filePathValue.isNull()) {
++		if (!filePathValue.isString()
++			|| filePathValue.toString().trimmed().isEmpty()) {
++			done(Error(u"file_path must be a non-empty string."_q));
++			return;
++		}
++		const auto raw = filePathValue.toString().trimmed();
++		const auto info = QFileInfo(raw);
++		if (!info.exists()) {
++			done(Error(u"File not found: "_q + raw));
++			return;
++		} else if (info.isDir()) {
++			done(Error(
++				u"file_path is a directory, not a file: "_q + raw));
++			return;
++		} else if (info.size() <= 0) {
++			done(Error(u"File is empty: "_q + raw));
++			return;
++		}
++		filePath = info.absoluteFilePath();
++		const auto mediaInfo = FileLoadTask::ReadMediaInformation(
++			filePath,
++			QByteArray(),
++			Core::MimeTypeForFile(QFileInfo(filePath)).name());
++		const auto image = mediaInfo
++			? std::get_if<Ui::PreparedFileInformation::Image>(
++				&mediaInfo->media)
++			: nullptr;
++		const auto video = mediaInfo
++			? std::get_if<Ui::PreparedFileInformation::Video>(
++				&mediaInfo->media)
++			: nullptr;
++		if (!image && !video) {
++			done(Error(
++				u"Story file must be a photo or video file."_q));
++			return;
++		}
++		const auto fileSize = QFileInfo(filePath).size();
++		if (image) {
++			if (image->animated) {
++				done(Error(
++					u"Animated images are not supported for stories; "
++					u"use a video file."_q));
++				return;
++			}
++			if (fileSize > Api::kStoryPhotoMaxFileSize) {
++				done(Error(
++					u"Story photo is too large (maximum is 10 MB)."_q));
++				return;
++			}
++			mediaKind = u"photo"_q;
++			media = Api::SendStoryPhoto{ .path = filePath };
++		} else {
++			if (fileSize > Api::kStoryVideoMaxFileSize) {
++				done(Error(
++					u"Story video is too large (maximum is 30 MB)."_q));
++				return;
++			}
++			if (video->duration > Api::kStoryVideoMaxDuration) {
++				done(Error(
++					u"Story video is too long (maximum is 60 seconds)."_q));
++				return;
++			}
++			mediaKind = u"video"_q;
++			media = Api::SendStoryVideo{
++				.path = filePath,
++				.hasAudio = video->hasAudio,
++			};
++		}
++	}
++	auto musicPath = QString();
++	const auto musicValue = args.value(u"music"_q);
++	if (!musicValue.isUndefined() && !musicValue.isNull()) {
++		if (!musicValue.isString()
++			|| musicValue.toString().trimmed().isEmpty()) {
++			done(Error(u"music must be a non-empty file path string."_q));
++			return;
++		}
++		musicPath = musicValue.toString().trimmed();
++		if (!QFileInfo::exists(musicPath)) {
++			done(Error(u"Music file not found: "_q + musicPath));
++			return;
++		}
++	}
++	auto removeMusic = false;
++	if (!ParseBool(
++			args,
++			u"remove_music"_q,
++			false,
++			&removeMusic,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	if (removeMusic && !musicPath.isEmpty()) {
++		done(Error(
++			u"music and remove_music cannot be used together."_q));
++		return;
++	}
++	const auto areasValue = args.value(u"media_areas"_q);
++	const auto hasAreas = !areasValue.isUndefined()
++		&& !areasValue.isNull();
++	auto areas = StoryAreasData();
++	if (!ParseStoryMediaAreas(session, args, &areas, &error)) {
++		done(Error(error));
++		return;
++	}
++	if (!hasCaption
++		&& !hasPrivacy
++		&& !media
++		&& musicPath.isEmpty()
++		&& !removeMusic
++		&& !hasAreas) {
++		done(Error(
++			u"Provide at least one of caption, privacy, file_path, "
++			u"music, remove_music or media_areas."_q));
++		return;
++	}
++	if (privacyLabel.isEmpty() && hasPrivacy) {
++		privacyLabel = u"everyone"_q;
++	}
++	auto baseRule = Api::UserPrivacy::Rule{ .option = privacyOption };
++	auto inputs = QStringList();
++	inputs += allowInputs;
+ 	inputs += excludeInputs;
+ 	if (inputs.isEmpty()) {
+ 		StartEditStory(
+@@ -10203,12 +11159,17 @@ void RunStoryManageCommand(
+ 			storyId,
+ 			hasCaption,
+ 			caption,
+-			std::move(entities),
++			std::move(tags),
+ 			hasPrivacy,
+ 			privacyLabel,
+ 			std::move(baseRule),
+ 			{},
+ 			{},
++			std::move(media),
++			musicPath,
++			removeMusic,
++			hasAreas,
++			std::move(areas),
+ 			std::move(done));
+ 		return;
+ 	}
+@@ -10260,12 +11221,17 @@ void RunStoryManageCommand(
+ 				storyId,
+ 				hasCaption,
+ 				caption,
+-				std::move(entities),
++				std::move(tags),
+ 				true,
+ 				privacyLabel,
+ 				std::move(rule),
+ 				allowInputs,
+ 				excludeInputs,
++				std::move(media),
++				musicPath,
++				removeMusic,
++				hasAreas,
++				std::move(areas),
+ 				std::move(state->done));
+ 		});
+ }
+@@ -10893,6 +11859,12 @@ void RunGroupAdminCommand(
+ 								}
+ 							}
+ 						}
++						EventHub::Instance().notifyAdminChanged(
++							strongNow,
++							state->peerId,
++							state->userId,
++							state->rank,
++							false);
+ 						auto response = GroupAdminBaseResponse(state);
+ 						response.insert(u"promoted"_q, true);
+ 						response.insert(u"admin"_q, true);
+@@ -10925,6 +11897,12 @@ void RunGroupAdminCommand(
+ 							return;
+ 						}
+ 						ApplyUpdatesDeferred(strongNow, result);
++						EventHub::Instance().notifyAdminChanged(
++							strongNow,
++							state->peerId,
++							state->userId,
++							state->rank,
++							false);
+ 						auto response = GroupAdminBaseResponse(state);
+ 						response.insert(u"promoted"_q, true);
+ 						response.insert(u"admin"_q, true);
+@@ -11013,6 +11991,12 @@ void RunGroupAdminCommand(
+ 								}
+ 							}
+ 						}
++						EventHub::Instance().notifyAdminChanged(
++							strongNow,
++							state->peerId,
++							state->userId,
++							QString(),
++							false);
+ 						auto response = GroupAdminBaseResponse(state);
+ 						response.insert(u"demoted"_q, true);
+ 						response.insert(u"admin"_q, false);
+@@ -11043,6 +12027,12 @@ void RunGroupAdminCommand(
+ 							return;
+ 						}
+ 						ApplyUpdatesDeferred(strongNow, result);
++						EventHub::Instance().notifyAdminChanged(
++							strongNow,
++							state->peerId,
++							state->userId,
++							QString(),
++							false);
+ 						auto response = GroupAdminBaseResponse(state);
+ 						response.insert(u"demoted"_q, true);
+ 						response.insert(u"admin"_q, false);
+@@ -11196,6 +12186,12 @@ void RunGroupAdminCommand(
+ 								return;
+ 							}
+ 							ApplyUpdatesDeferred(strongFinal, updates);
++							EventHub::Instance().notifyAdminChanged(
++								strongFinal,
++								state->peerId,
++								state->userId,
++								state->rank,
++								true);
+ 							auto response = GroupAdminBaseResponse(state);
+ 							response.insert(u"updated"_q, true);
+ 							response.insert(u"rank"_q, state->rank);
+@@ -12562,28 +13558,2211 @@ void RunDeleteDialogCommand(
+ 			if (state->finished) {
+ 				return;
+ 			}
+-			const auto strongNow = state->session.get();
+-			if (!strongNow) {
+-				FinishDeleteDialogError(state, u"Session was closed."_q);
+-				return;
++			const auto strongNow = state->session.get();
++			if (!strongNow) {
++				FinishDeleteDialogError(state, u"Session was closed."_q);
++				return;
++			}
++			ApplyUpdatesDeferred(strongNow, result);
++			FinishDeleteDialogOk(state);
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			if (failError.type() == u"USER_NOT_PARTICIPANT"_q) {
++				FinishDeleteDialogOk(state);
++				return;
++			}
++			FinishDeleteDialogError(
++				state,
++				u"Delete dialog failed: "_q + failError.type());
++		}).send();
++		return;
++	}
++	ContinueDeleteDialog(state);
++}
++
++[[nodiscard]] QJsonObject FolderToJson(const Data::ChatFilter &filter) {
++	auto object = QJsonObject();
++	object.insert(u"folder_id"_q, int(filter.id()));
++	object.insert(u"title"_q, filter.titleText().text);
++	object.insert(u"icon_emoji"_q, filter.iconEmoji());
++	if (const auto color = filter.colorIndex()) {
++		object.insert(u"color_index"_q, int(*color));
++	}
++	object.insert(u"is_default"_q, filter.id() == 0);
++	object.insert(u"chatlist"_q, filter.chatlist());
++	object.insert(u"has_my_links"_q, filter.hasMyLinks());
++	object.insert(u"chosen_chats_only"_q, filter.chosenChatsOnly());
++	object.insert(u"static_title"_q, filter.staticTitle());
++	using Flag = Data::ChatFilter::Flag;
++	const auto flags = filter.flags();
++	auto rules = QJsonArray();
++	if (flags & Flag::Contacts) {
++		rules.append(u"contacts"_q);
++	}
++	if (flags & Flag::NonContacts) {
++		rules.append(u"non_contacts"_q);
++	}
++	if (flags & Flag::Groups) {
++		rules.append(u"groups"_q);
++	}
++	if (flags & Flag::Channels) {
++		rules.append(u"channels"_q);
++	}
++	if (flags & Flag::Bots) {
++		rules.append(u"bots"_q);
++	}
++	if (flags & Flag::NoMuted) {
++		rules.append(u"no_muted"_q);
++	}
++	if (flags & Flag::NoRead) {
++		rules.append(u"no_read"_q);
++	}
++	if (flags & Flag::NoArchived) {
++		rules.append(u"no_archived"_q);
++	}
++	object.insert(u"rules"_q, rules);
++	object.insert(u"pinned_count"_q, int(filter.pinned().size()));
++	object.insert(u"always_count"_q, int(filter.always().size()));
++	object.insert(u"never_count"_q, int(filter.never().size()));
++	return object;
++}
++
++[[nodiscard]] bool ParseFolderRuleFlags(
++		const QJsonObject &args,
++		Data::ChatFilter::Flags fallback,
++		Data::ChatFilter::Flags *out,
++		bool *present,
++		QString *error) {
++	const auto value = args.value(u"rules"_q);
++	if (value.isUndefined() || value.isNull()) {
++		*present = false;
++		*out = fallback;
++		return true;
++	}
++	*present = true;
++	if (!value.isArray()) {
++		*error = u"rules must be an array of strings."_q;
++		return false;
++	}
++	using Flag = Data::ChatFilter::Flag;
++	auto flags = Data::ChatFilter::Flags();
++	for (const auto &entry : value.toArray()) {
++		if (!entry.isString()) {
++			*error = u"rules must contain only strings."_q;
++			return false;
++		}
++		const auto rule = entry.toString().trimmed().toLower();
++		if (rule == u"contacts"_q) {
++			flags |= Flag::Contacts;
++		} else if (rule == u"non_contacts"_q) {
++			flags |= Flag::NonContacts;
++		} else if (rule == u"groups"_q) {
++			flags |= Flag::Groups;
++		} else if (rule == u"channels"_q
++			|| rule == u"broadcasts"_q) {
++			flags |= Flag::Channels;
++		} else if (rule == u"bots"_q) {
++			flags |= Flag::Bots;
++		} else if (rule == u"no_muted"_q
++			|| rule == u"exclude_muted"_q) {
++			flags |= Flag::NoMuted;
++		} else if (rule == u"no_read"_q
++			|| rule == u"exclude_read"_q) {
++			flags |= Flag::NoRead;
++		} else if (rule == u"no_archived"_q
++			|| rule == u"exclude_archived"_q) {
++			flags |= Flag::NoArchived;
++		} else {
++			*error = u"Unknown folder rule: "_q + rule;
++			return false;
++		}
++	}
++	*out = flags;
++	return true;
++}
++
++[[nodiscard]] bool ParseFolderChats(
++		Main::Session *session,
++		const QJsonObject &args,
++		const QString &key,
++		std::vector<not_null<History*>> *out,
++		bool *present,
++		QString *error) {
++	const auto value = args.value(key);
++	if (value.isUndefined() || value.isNull()) {
++		*present = false;
++		return true;
++	}
++	*present = true;
++	if (!value.isArray()) {
++		*error = key + u" must be an array of chat ids or usernames."_q;
++		return false;
++	}
++	const auto array = value.toArray();
++	if (array.size() > 200) {
++		*error = key + u" must contain at most 200 chats."_q;
++		return false;
++	}
++	for (auto i = 0; i != array.size(); ++i) {
++		const auto entry = array[i];
++		if (!entry.isString() || entry.toString().trimmed().isEmpty()) {
++			*error = key + u"[" + QString::number(i)
++				+ u"] must be a non-empty string."_q;
++			return false;
++		}
++		const auto peer = FindPeer(session, entry.toString());
++		if (!peer) {
++			*error = u"Chat not found in the loaded chat list: "_q
++				+ entry.toString();
++			return false;
++		}
++		const auto history = session->data().history(peer);
++		const auto already = ranges::any_of(
++			*out,
++			[&](not_null<History*> item) {
++				return item.get() == history.get();
++			});
++		if (!already) {
++			out->push_back(history);
++		}
++	}
++	return true;
++}
++
++[[nodiscard]] Data::ChatFilter MakeFolderFilter(
++		FilterId id,
++		const Data::ChatFilterTitle &title,
++		const QString &iconEmoji,
++		std::optional<uint8> color,
++		Data::ChatFilter::Flags flags,
++		const std::vector<not_null<History*>> &chats,
++		const std::vector<not_null<History*>> &pinnedChats,
++		const std::vector<not_null<History*>> &excludeChats) {
++	auto always = base::flat_set<not_null<History*>>();
++	auto pinned = std::vector<not_null<History*>>();
++	auto never = base::flat_set<not_null<History*>>();
++	for (const auto &history : pinnedChats) {
++		const auto already = ranges::any_of(
++			pinned,
++			[&](not_null<History*> item) {
++				return item.get() == history.get();
++			});
++		if (!already) {
++			pinned.push_back(history);
++		}
++	}
++	for (const auto &history : chats) {
++		const auto isPinned = ranges::any_of(
++			pinned,
++			[&](not_null<History*> item) {
++				return item.get() == history.get();
++			});
++		if (!isPinned && !always.contains(history)) {
++			always.insert(history);
++		}
++	}
++	for (const auto &history : excludeChats) {
++		const auto isPinned = ranges::any_of(
++			pinned,
++			[&](not_null<History*> item) {
++				return item.get() == history.get();
++			});
++		if (!always.contains(history)
++			&& !isPinned
++			&& !never.contains(history)) {
++			never.insert(history);
++		}
++	}
++	return Data::ChatFilter(
++		id,
++		title,
++		iconEmoji,
++		color,
++		flags,
++		std::move(always),
++		std::move(pinned),
++		std::move(never));
++}
++
++void RunFolderCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	if (name == u"reorder_folders"_q) {
++		const auto value = args.value(u"folder_ids"_q);
++		if (!value.isArray()) {
++			done(Error(
++				u"folder_ids is required and must be an array of "
++				u"folder ids."_q));
++			return;
++		}
++		const auto array = value.toArray();
++		if (array.isEmpty() || array.size() > 100) {
++			done(Error(
++				u"folder_ids must contain between 1 and 100 ids."_q));
++			return;
++		}
++		auto order = std::vector<FilterId>();
++		order.reserve(array.size());
++		for (auto i = 0; i != array.size(); ++i) {
++			const auto entry = array[i];
++			if (!entry.isDouble()
++				|| double(int(entry.toDouble())) != entry.toDouble()
++				|| entry.toDouble() < 0
++				|| entry.toDouble() > 0x7FFFFFFF) {
++				done(Error(
++					u"folder_ids["_q + QString::number(i)
++					+ u"] must be a non-negative integer."_q));
++				return;
++			}
++			const auto id = int(entry.toDouble());
++			if (ranges::contains(order, FilterId(id))) {
++				done(Error(
++					u"folder_ids contains duplicate id: "_q
++					+ QString::number(id)));
++				return;
++			}
++			order.push_back(FilterId(id));
++		}
++		auto &filters = session->data().chatsFilters();
++		const auto &list = filters.list();
++		for (const auto id : order) {
++			if (id != 0
++				&& !ranges::contains(list, id, &Data::ChatFilter::id)) {
++				done(Error(
++					u"Folder not found: "_q + QString::number(id)));
++				return;
++			}
++		}
++		for (const auto &filter : list) {
++			if (!ranges::contains(order, filter.id())) {
++				done(Error(
++					u"folder_ids must include every existing folder id, "
++					u"missing: "_q + QString::number(filter.id())));
++				return;
++			}
++		}
++		filters.saveOrder(order);
++		auto result = QJsonObject();
++		result.insert(u"reordered"_q, true);
++		auto ids = QJsonArray();
++		for (const auto id : order) {
++			ids.append(int(id));
++		}
++		result.insert(u"folder_ids"_q, ids);
++		done(Ok(result));
++		return;
++	}
++	if (name == u"delete_folder"_q) {
++		auto folderId = 0;
++		if (!ParseInt(
++				args,
++				u"folder_id"_q,
++				0,
++				1,
++				0x7FFFFFFF,
++				&folderId,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		auto &filters = session->data().chatsFilters();
++		const auto &list = filters.list();
++		const auto i = ranges::find(
++			list,
++			FilterId(folderId),
++			&Data::ChatFilter::id);
++		if (i == end(list)) {
++			done(Error(
++				u"Folder not found: "_q + QString::number(folderId)));
++			return;
++		}
++		const auto was = *i;
++		struct DeleteFolderState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			FilterId folderId = 0;
++			Data::ChatFilter was;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<DeleteFolderState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->folderId = FilterId(folderId);
++		state->was = was;
++		filters.remove(FilterId(folderId));
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			if (const auto strong = state->session.get()) {
++				strong->data().chatsFilters().set(state->was);
++			}
++			state->done(Error(u"Deleting folder timed out."_q));
++		});
++		session->api().request(MTPmessages_UpdateDialogFilter(
++			MTP_flags(MTPmessages_UpdateDialogFilter::Flag(0)),
++			MTP_int(folderId),
++			MTPDialogFilter()
++		)).done([=](const MTPBool &) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			auto response = QJsonObject();
++			response.insert(u"deleted"_q, true);
++			response.insert(u"folder_id"_q, int(state->folderId));
++			state->done(Ok(response));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			if (const auto strong = state->session.get()) {
++				strong->data().chatsFilters().set(state->was);
++			}
++			state->done(Error(
++				u"Delete folder failed: "_q + failError.type()));
++		}).send();
++		return;
++	}
++	const auto isCreate = (name == u"create_folder"_q);
++	auto folderId = 0;
++	auto existing = Data::ChatFilter();
++	auto hasExisting = false;
++	if (!isCreate) {
++		if (!ParseInt(
++				args,
++				u"folder_id"_q,
++				0,
++				1,
++				0x7FFFFFFF,
++				&folderId,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		auto &filters = session->data().chatsFilters();
++		const auto &list = filters.list();
++		const auto i = ranges::find(
++			list,
++			FilterId(folderId),
++			&Data::ChatFilter::id);
++		if (i == end(list)) {
++			done(Error(
++				u"Folder not found: "_q + QString::number(folderId)));
++			return;
++		}
++		existing = *i;
++		hasExisting = true;
++	}
++	auto title = isCreate ? QString() : existing.titleText().text;
++	const auto titleValue = args.value(u"title"_q);
++	if (titleValue.isUndefined() || titleValue.isNull()) {
++		if (isCreate) {
++			done(Error(u"title is required and must be a non-empty string."_q));
++			return;
++		}
++	} else {
++		if (!titleValue.isString()
++			|| titleValue.toString().trimmed().isEmpty()) {
++			done(Error(u"title must be a non-empty string."_q));
++			return;
++		}
++		title = titleValue.toString().trimmed();
++	}
++	auto iconEmoji = isCreate ? QString() : existing.iconEmoji();
++	const auto iconValue = args.value(u"icon_emoji"_q);
++	if (!iconValue.isUndefined() && !iconValue.isNull()) {
++		if (!iconValue.isString()) {
++			done(Error(u"icon_emoji must be a string."_q));
++			return;
++		}
++		iconEmoji = iconValue.toString().trimmed();
++	}
++	auto color = isCreate
++		? std::optional<uint8>()
++		: existing.colorIndex();
++	const auto colorValue = args.value(u"color_index"_q);
++	if (!colorValue.isUndefined() && !colorValue.isNull()) {
++		auto colorIndex = 0;
++		if (!ParseInt(
++				args,
++				u"color_index"_q,
++				0,
++				-1,
++				255,
++				&colorIndex,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		if (colorIndex < 0) {
++			color = std::nullopt;
++		} else {
++			color = uint8(colorIndex);
++		}
++	}
++	auto flags = isCreate
++		? Data::ChatFilter::Flags()
++		: existing.flags();
++	auto rulesPresent = false;
++	if (!ParseFolderRuleFlags(
++			args,
++			flags,
++			&flags,
++			&rulesPresent,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	if (!isCreate && rulesPresent) {
++		using Flag = Data::ChatFilter::Flag;
++		auto rebuilt = Data::ChatFilter::Flags();
++		// ParseFolderRuleFlags returned only the rule bits from the input.
++		rebuilt = flags;
++		if (existing.chatlist()) {
++			rebuilt |= Flag::Chatlist;
++		}
++		if (existing.hasMyLinks()) {
++			rebuilt |= Flag::HasMyLinks;
++		}
++		if (existing.staticTitle()) {
++			rebuilt |= Flag::StaticTitle;
++		}
++		flags = rebuilt;
++	}
++	auto chats = std::vector<not_null<History*>>();
++	auto pinnedChats = std::vector<not_null<History*>>();
++	auto excludeChats = std::vector<not_null<History*>>();
++	auto chatsPresent = false;
++	auto pinnedPresent = false;
++	auto excludePresent = false;
++	if (!ParseFolderChats(
++			session,
++			args,
++			u"chats"_q,
++			&chats,
++			&chatsPresent,
++			&error)
++		|| !ParseFolderChats(
++			session,
++			args,
++			u"pinned_chats"_q,
++			&pinnedChats,
++			&pinnedPresent,
++			&error)
++		|| !ParseFolderChats(
++			session,
++			args,
++			u"exclude_chats"_q,
++			&excludeChats,
++			&excludePresent,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	if (!isCreate) {
++		if (!chatsPresent) {
++			for (const auto &history : existing.always()) {
++				chats.push_back(history);
++			}
++		}
++		if (!pinnedPresent) {
++			for (const auto &history : existing.pinned()) {
++				pinnedChats.push_back(history);
++			}
++		}
++		if (!excludePresent) {
++			for (const auto &history : existing.never()) {
++				excludeChats.push_back(history);
++			}
++		}
++	}
++	auto &filters = session->data().chatsFilters();
++	const auto newId = isCreate
++		? [&] {
++			const auto &list = filters.list();
++			auto candidate = 2;
++			while (ranges::contains(
++					list,
++					candidate,
++					&Data::ChatFilter::id)) {
++				++candidate;
++			}
++			return candidate;
++		}()
++		: folderId;
++	const auto filterTitle = Data::ChatFilterTitle{
++		TextWithEntities{ title },
++		hasExisting && existing.staticTitle(),
++	};
++	const auto updated = MakeFolderFilter(
++		FilterId(newId),
++		filterTitle,
++		iconEmoji,
++		color,
++		flags,
++		chats,
++		pinnedChats,
++		excludeChats);
++	struct FolderSaveState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		FilterId folderId = 0;
++		Data::ChatFilter updated;
++		Data::ChatFilter previous;
++		bool isCreate = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<FolderSaveState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->folderId = FilterId(newId);
++	state->updated = updated;
++	state->previous = existing;
++	state->isCreate = isCreate;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		if (const auto strong = state->session.get()) {
++			auto &filtersNow = strong->data().chatsFilters();
++			if (state->isCreate) {
++				filtersNow.remove(state->folderId);
++			} else {
++				filtersNow.set(state->previous);
++			}
++		}
++		state->done(Error(
++			state->isCreate
++			? u"Creating folder timed out."_q
++			: u"Updating folder timed out."_q));
++	});
++	filters.set(updated);
++	const auto requestId = session->api().request(
++		MTPmessages_UpdateDialogFilter(
++			MTP_flags(MTPmessages_UpdateDialogFilter::Flag::f_filter),
++			MTP_int(newId),
++			updated.tl()
++		)
++	).done([=](const MTPBool &) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = FolderToJson(state->updated);
++		response.insert(
++			state->isCreate ? u"created"_q : u"updated"_q,
++			true);
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		if (const auto strong = state->session.get()) {
++			auto &filtersNow = strong->data().chatsFilters();
++			if (state->isCreate) {
++				filtersNow.remove(state->folderId);
++			} else {
++				filtersNow.set(state->previous);
++			}
++		}
++		state->done(Error(
++			(state->isCreate
++				? u"Create folder failed: "_q
++				: u"Update folder failed: "_q)
++			+ failError.type()));
++	}).send();
++	if (isCreate) {
++		auto order = std::vector<FilterId>();
++		for (const auto &entry : filters.list()) {
++			order.push_back(entry.id());
++		}
++		filters.saveOrder(order, requestId);
++	}
++}
++
++void RunFolderChatCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto folderId = 0;
++	if (!ParseInt(
++			args,
++			u"folder_id"_q,
++			0,
++			1,
++			0x7FFFFFFF,
++			&folderId,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	const auto history = session->data().history(peer);
++	auto &filters = session->data().chatsFilters();
++	const auto &list = filters.list();
++	const auto i = ranges::find(
++		list,
++		FilterId(folderId),
++		&Data::ChatFilter::id);
++	if (i == end(list)) {
++		done(Error(
++			u"Folder not found: "_q + QString::number(folderId)));
++		return;
++	}
++	const auto was = *i;
++	const auto add = (name == u"add_chat_to_folder"_q);
++	auto pinnedRequested = false;
++	if (add
++		&& !ParseBool(
++			args,
++			u"pinned"_q,
++			false,
++			&pinnedRequested,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto always = was.always();
++	auto pinned = was.pinned();
++	auto never = was.never();
++	// Build the updated filter using the same rules as ChangedFilter().
++	auto updated = was;
++	if (add) {
++		never.remove(history);
++		auto probe = Data::ChatFilter(
++			was.id(),
++			was.title(),
++			was.iconEmoji(),
++			was.colorIndex(),
++			was.flags(),
++			always,
++			pinned,
++			never);
++		if (!probe.contains(history)) {
++			always.insert(history);
++		}
++		if (pinnedRequested) {
++			always.remove(history);
++			const auto alreadyPinned = ranges::any_of(
++				pinned,
++				[&](not_null<History*> item) {
++					return item.get() == history.get();
++				});
++			if (!alreadyPinned) {
++				pinned.push_back(history);
++			}
++		}
++		updated = Data::ChatFilter(
++			was.id(),
++			was.title(),
++			was.iconEmoji(),
++			was.colorIndex(),
++			was.flags(),
++			std::move(always),
++			std::move(pinned),
++			std::move(never));
++	} else {
++		always.remove(history);
++		pinned.erase(
++			ranges::remove(pinned, history),
++			end(pinned));
++		auto probe = Data::ChatFilter(
++			was.id(),
++			was.title(),
++			was.iconEmoji(),
++			was.colorIndex(),
++			was.flags(),
++			always,
++			pinned,
++			never);
++		if (probe.contains(history)) {
++			never.insert(history);
++		}
++		updated = Data::ChatFilter(
++			was.id(),
++			was.title(),
++			was.iconEmoji(),
++			was.colorIndex(),
++			was.flags(),
++			std::move(always),
++			std::move(pinned),
++			std::move(never));
++	}
++	struct FolderChatState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		Data::ChatFilter updated;
++		Data::ChatFilter previous;
++		QString chatId;
++		QString chatTitle;
++		bool add = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<FolderChatState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->updated = updated;
++	state->previous = was;
++	state->chatId = QString::number(peer->id.value);
++	state->chatTitle = peer->name();
++	state->add = add;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		if (const auto strong = state->session.get()) {
++			strong->data().chatsFilters().set(state->previous);
++		}
++		state->done(Error(u"Updating folder chats timed out."_q));
++	});
++	filters.set(updated);
++	session->api().request(MTPmessages_UpdateDialogFilter(
++		MTP_flags(MTPmessages_UpdateDialogFilter::Flag::f_filter),
++		MTP_int(folderId),
++		updated.tl()
++	)).done([=](const MTPBool &) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = QJsonObject();
++		response.insert(u"updated"_q, true);
++		response.insert(state->add ? u"added"_q : u"removed"_q, true);
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"title"_q, state->chatTitle);
++		response.insert(u"folder"_q, FolderToJson(state->updated));
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		if (const auto strong = state->session.get()) {
++			strong->data().chatsFilters().set(state->previous);
++		}
++		state->done(Error(
++			u"Update folder chats failed: "_q + failError.type()));
++	}).send();
++}
++
++void RunBlockCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	if (name == u"list_blocked"_q) {
++		auto offset = 0;
++		auto limit = 50;
++		if (!ParseInt(
++				args,
++				u"offset"_q,
++				0,
++				0,
++				1000000,
++				&offset,
++				&error)
++			|| !ParseInt(
++				args,
++				u"limit"_q,
++				50,
++				1,
++				100,
++				&limit,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		struct BlockedListState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<BlockedListState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(u"Loading blocked peers timed out."_q));
++		});
++		session->api().request(MTPcontacts_GetBlocked(
++			MTP_flags(0),
++			MTP_int(offset),
++			MTP_int(limit)
++		)).done([=](const MTPcontacts_Blocked &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			state->finished = true;
++			auto &owner = strong->data();
++			const auto append = [&](auto &&data) {
++				owner.processUsers(data.vusers());
++				owner.processChats(data.vchats());
++				return data.vblocked().v;
++			};
++			auto total = 0;
++			auto list = QVector<MTPPeerBlocked>();
++			result.match([&](const MTPDcontacts_blockedSlice &data) {
++				list = append(data);
++				total = data.vcount().v;
++			}, [&](const MTPDcontacts_blocked &data) {
++				list = append(data);
++				total = int(list.size());
++			});
++			auto blocked = QJsonArray();
++			for (const auto &entry : list) {
++				entry.match([&](const MTPDpeerBlocked &data) {
++					const auto peerId = peerFromMTP(data.vpeer_id());
++					const auto peer = owner.peerLoaded(peerId);
++					if (!peer) {
++						return;
++					}
++					auto object = QJsonObject();
++					object.insert(
++						u"chat_id"_q,
++						QString::number(peer->id.value));
++					object.insert(u"type"_q, PeerType(peer));
++					object.insert(u"title"_q, peer->name());
++					object.insert(u"username"_q, peer->username());
++					object.insert(u"date"_q, int(data.vdate().v));
++					if (peer->isUser()) {
++						object.insert(
++							u"user_id"_q,
++							QString::number(peer->id.value));
++					}
++					blocked.append(object);
++				});
++			}
++			auto response = QJsonObject();
++			response.insert(u"blocked"_q, blocked);
++			response.insert(u"count"_q, int(blocked.size()));
++			response.insert(u"total"_q, total);
++			response.insert(u"offset"_q, offset);
++			state->done(Ok(response));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"List blocked failed: "_q + failError.type()));
++		}).send();
++		return;
++	}
++	const auto block = (name == u"block_user"_q);
++	const auto userValue = args.value(u"user"_q);
++	if (!userValue.isString()
++		|| userValue.toString().trimmed().isEmpty()) {
++		done(Error(u"user is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto peer = FindPeer(session, userValue.toString());
++	if (!peer) {
++		done(Error(
++			u"User not found in the loaded chat list: "_q
++			+ userValue.toString()));
++		return;
++	}
++	if (!peer->isUser()) {
++		done(Error(u"user must be a user account."_q));
++		return;
++	}
++	struct BlockState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		PeerId peerId = 0;
++		QString userId;
++		QString name;
++		QString username;
++		bool block = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<BlockState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->peerId = peer->id;
++	state->userId = QString::number(peer->id.value);
++	state->name = peer->name();
++	state->username = peer->username();
++	state->block = block;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			state->block
++			? u"Blocking user timed out."_q
++			: u"Unblocking user timed out."_q));
++	});
++	const auto onDone = [=](const MTPBool &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		const auto peerNow =
++			strong->data().peer(state->peerId).get();
++		if (peerNow) {
++			peerNow->setIsBlocked(state->block);
++			strong->changes().peerUpdated(
++				not_null<PeerData*>(peerNow),
++				Data::PeerUpdate::Flag::IsBlocked);
++		}
++		auto response = QJsonObject();
++		response.insert(
++			state->block ? u"blocked"_q : u"unblocked"_q,
++			true);
++		response.insert(u"user_id"_q, state->userId);
++		response.insert(u"name"_q, state->name);
++		response.insert(u"username"_q, state->username);
++		state->done(Ok(response));
++	};
++	const auto onFail = [=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			(state->block
++				? u"Block user failed: "_q
++				: u"Unblock user failed: "_q)
++			+ failError.type()));
++	};
++	if (block) {
++		session->api().request(MTPcontacts_Block(
++			MTP_flags(0),
++			peer->input()
++		)).done(onDone).fail(onFail).send();
++	} else {
++		session->api().request(MTPcontacts_Unblock(
++			MTP_flags(0),
++			peer->input()
++		)).done(onDone).fail(onFail).send();
++	}
++}
++
++[[nodiscard]] ChannelData *FindCommunityPeer(
++		Main::Session *session,
++		const QString &input) {
++	const auto peer = FindPeer(session, input);
++	if (!peer) {
++		return nullptr;
++	}
++	const auto channel = peer->asChannel();
++	return (channel && channel->isCommunity()) ? channel : nullptr;
++}
++
++[[nodiscard]] bool ParseCommunityArg(
++		const QJsonObject &args,
++		Main::Session *session,
++		ChannelData **out,
++		QString *error) {
++	const auto value = args.value(u"community"_q);
++	if (!value.isString() || value.toString().trimmed().isEmpty()) {
++		*error = u"community is required and must be a non-empty "
++			u"chat id or @username."_q;
++		return false;
++	}
++	const auto input = value.toString().trimmed();
++	const auto channel = FindCommunityPeer(session, input);
++	if (!channel) {
++		*error = u"Community not found: "_q + input;
++		return false;
++	}
++	*out = channel;
++	return true;
++}
++
++[[nodiscard]] bool ParsePeerArg(
++		const QJsonObject &args,
++		Main::Session *session,
++		const QString &key,
++		PeerData **out,
++		QString *error) {
++	const auto value = args.value(key);
++	if (!value.isString() || value.toString().trimmed().isEmpty()) {
++		*error = key + u" is required and must be a non-empty string."_q;
++		return false;
++	}
++	const auto input = value.toString().trimmed();
++	const auto peer = FindPeer(session, input);
++	if (!peer) {
++		*error = u"Chat not found in the loaded chat list: "_q + input;
++		return false;
++	}
++	*out = peer;
++	return true;
++}
++
++void RunCommunityCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	if (name == u"create_community"_q) {
++		const auto titleValue = args.value(u"title"_q);
++		if (!titleValue.isString()
++			|| titleValue.toString().trimmed().isEmpty()) {
++			done(Error(u"title is required and must be a non-empty string."_q));
++			return;
++		}
++		auto about = QString();
++		const auto aboutValue = args.value(u"about"_q);
++		if (!aboutValue.isUndefined() && !aboutValue.isNull()) {
++			if (!aboutValue.isString()) {
++				done(Error(u"about must be a string."_q));
++				return;
++			}
++			about = aboutValue.toString();
++		}
++		auto chatValue = args.value(u"chat"_q);
++		if (chatValue.isUndefined() || chatValue.isNull()) {
++			chatValue = args.value(u"peer"_q);
++		}
++		if (!chatValue.isString()
++			|| chatValue.toString().trimmed().isEmpty()) {
++			done(Error(
++				u"chat is required and must be a non-empty string."_q));
++			return;
++		}
++		const auto peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		auto hidden = false;
++		if (!ParseBool(args, u"hidden"_q, false, &hidden, &error)) {
++			done(Error(error));
++			return;
++		}
++		struct CreateCommunityState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<CreateCommunityState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(u"Creating community timed out."_q));
++		});
++		session->api().communities().create(
++			titleValue.toString().trimmed(),
++			about,
++			peer,
++			hidden,
++			[=](not_null<ChannelData*> community) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				auto response = QJsonObject();
++				response.insert(u"created"_q, true);
++				response.insert(
++					u"chat_id"_q,
++					QString::number(community->id.value));
++				response.insert(u"title"_q, community->name());
++				response.insert(u"username"_q, community->username());
++				response.insert(u"about"_q, community->about());
++				state->done(Ok(response));
++			},
++			[=](const QString &failError) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				state->done(Error(
++					u"Create community failed: "_q
++					+ (failError.isEmpty()
++						? u"unknown error"_q
++						: failError)));
++			});
++		return;
++	}
++	if (name == u"delete_community"_q) {
++		auto channel = (ChannelData*)nullptr;
++		if (!ParseCommunityArg(args, session, &channel, &error)) {
++			done(Error(error));
++			return;
++		}
++		struct DeleteCommunityState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			PeerId peerId = 0;
++			QString chatId;
++			QString title;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<DeleteCommunityState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = channel->id;
++		state->chatId = QString::number(channel->id.value);
++		state->title = channel->name();
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(u"Deleting community timed out."_q));
++		});
++		session->api().request(MTPchannels_DeleteChannel(
++			channel->inputChannel()
++		)).done([=](const MTPUpdates &result) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->finished = true;
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			state->finished = true;
++			strong->api().applyUpdates(result);
++			if (const auto peerNow =
++					strong->data().peer(state->peerId).get()) {
++				strong->data().deleteConversationLocally(
++					not_null<PeerData*>(peerNow));
++			}
++			auto response = QJsonObject();
++			response.insert(u"deleted"_q, true);
++			response.insert(u"chat_id"_q, state->chatId);
++			response.insert(u"title"_q, state->title);
++			state->done(Ok(response));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Delete community failed: "_q + failError.type()));
++		}).send();
++		return;
++	}
++	if (name == u"get_community_peer_link_requests"_q) {
++		auto channel = (ChannelData*)nullptr;
++		if (!ParseCommunityArg(args, session, &channel, &error)) {
++			done(Error(error));
++			return;
++		}
++		auto offset = QString();
++		const auto offsetValue = args.value(u"offset"_q);
++		if (!offsetValue.isUndefined() && !offsetValue.isNull()) {
++			if (!offsetValue.isString()) {
++				done(Error(u"offset must be a string."_q));
++				return;
++			}
++			offset = offsetValue.toString();
++		}
++		auto limit = 50;
++		if (!ParseInt(
++				args,
++				u"limit"_q,
++				50,
++				1,
++				100,
++				&limit,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		struct RequestsState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<RequestsState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Loading community requests timed out."_q));
++		});
++		session->api().communities().requestPeerLinkRequests(
++			channel,
++			offset,
++			limit,
++			[=](Api::CommunityPeerRequestsSlice slice) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				auto requests = QJsonArray();
++				for (const auto &entry : slice.list) {
++					auto object = QJsonObject();
++					object.insert(
++						u"chat_id"_q,
++						QString::number(entry.peer->id.value));
++					object.insert(
++						u"type"_q,
++						PeerType(entry.peer.get()));
++					object.insert(
++						u"title"_q,
++						entry.peer->name());
++					object.insert(
++						u"username"_q,
++						entry.peer->username());
++					object.insert(u"visible"_q, entry.visible);
++					object.insert(u"date"_q, int(entry.date));
++					if (entry.requestedBy) {
++						auto by = QJsonObject();
++						by.insert(
++							u"user_id"_q,
++							QString::number(
++								entry.requestedBy->id.value));
++						by.insert(
++							u"name"_q,
++							entry.requestedBy->name());
++						by.insert(
++							u"username"_q,
++							entry.requestedBy->username());
++						object.insert(
++							u"requested_by"_q,
++							by);
++					}
++					requests.append(object);
++				}
++				auto response = QJsonObject();
++				response.insert(u"requests"_q, requests);
++				response.insert(
++					u"count"_q,
++					int(requests.size()));
++				response.insert(
++					u"total_count"_q,
++					slice.totalCount);
++				response.insert(
++					u"next_offset"_q,
++					slice.nextOffset);
++				state->done(Ok(response));
++			});
++		return;
++	}
++	if (name == u"get_community_participant_chats"_q) {
++		auto channel = (ChannelData*)nullptr;
++		if (!ParseCommunityArg(args, session, &channel, &error)) {
++			done(Error(error));
++			return;
++		}
++		const auto userValue = args.value(u"user"_q);
++		if (!userValue.isString()
++			|| userValue.toString().trimmed().isEmpty()) {
++			done(Error(
++				u"user is required and must be a non-empty string."_q));
++			return;
++		}
++		struct ParticipantChatsState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			bool finished = false;
++		};
++		const auto state =
++			std::make_shared<ParticipantChatsState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Loading participant chats timed out."_q));
++		});
++		ResolveUsersList(
++			session,
++			QStringList{ userValue.toString().trimmed() },
++			[=](std::vector<not_null<UserData*>> resolved,
++				const QString &resolveError) {
++				if (state->finished) {
++					return;
++				}
++				if (!resolveError.isEmpty()) {
++					state->finished = true;
++					state->done(Error(resolveError));
++					return;
++				}
++				if (resolved.empty()) {
++					state->finished = true;
++					state->done(Error(
++						u"User not found: "_q
++						+ userValue.toString().trimmed()));
++					return;
++				}
++				const auto strong = state->session.get();
++				if (!strong) {
++					state->finished = true;
++					state->done(Error(u"Session was closed."_q));
++					return;
++				}
++				const auto communityNow =
++					strong->data().channelLoaded(peerToChannel(channel->id));
++				if (!communityNow || !communityNow->isCommunity()) {
++					state->finished = true;
++					state->done(Error(
++						u"Community not found: "_q
++						+ QString::number(channel->id.value)));
++					return;
++				}
++				const auto participant = resolved.front();
++				strong->api().communities()
++					.requestParticipantJoinedChats(
++						communityNow,
++						participant,
++						[=](Api::CommunityParticipantJoinedChats
++								joined) {
++							if (state->finished) {
++								return;
++							}
++							state->finished = true;
++							const auto serialize = [](
++									const std::vector<
++										not_null<PeerData*>>
++										&peers) {
++								auto list = QJsonArray();
++								for (const auto &item : peers) {
++									auto object = QJsonObject();
++									object.insert(
++										u"chat_id"_q,
++										QString::number(
++											item->id.value));
++									object.insert(
++										u"type"_q,
++										PeerType(item.get()));
++									object.insert(
++										u"title"_q,
++										item->name());
++									object.insert(
++										u"username"_q,
++										item->username());
++									list.append(object);
++								}
++								return list;
++							};
++							auto response = QJsonObject();
++							response.insert(
++								u"community_id"_q,
++								QString::number(
++									communityNow->id.value));
++							response.insert(
++								u"user_id"_q,
++								QString::number(
++									participant->id.value));
++							response.insert(
++								u"creator_chats"_q,
++								serialize(
++									joined.creatorChats));
++							response.insert(
++								u"joined_chats"_q,
++								serialize(
++									joined.joinedChats));
++							state->done(Ok(response));
++						});
++			});
++		return;
++	}
++	// edit_community
++	if (name == u"edit_community"_q) {
++		auto channel = (ChannelData*)nullptr;
++		if (!ParseCommunityArg(args, session, &channel, &error)) {
++			done(Error(error));
++			return;
++		}
++		auto hasTitle = false;
++		auto newTitle = QString();
++		const auto titleValue = args.value(u"title"_q);
++		if (!titleValue.isUndefined() && !titleValue.isNull()) {
++			if (!titleValue.isString()
++				|| titleValue.toString().trimmed().isEmpty()) {
++				done(Error(u"title must be a non-empty string."_q));
++				return;
++			}
++			hasTitle = true;
++			newTitle = titleValue.toString().trimmed();
++		}
++		auto hasAbout = false;
++		auto newAbout = QString();
++		const auto aboutValue = args.value(u"about"_q);
++		if (!aboutValue.isUndefined() && !aboutValue.isNull()) {
++			if (!aboutValue.isString()) {
++				done(Error(u"about must be a string."_q));
++				return;
++			}
++			hasAbout = true;
++			newAbout = aboutValue.toString();
++		}
++		if (!hasTitle && !hasAbout) {
++			done(Error(u"Provide at least one of title or about."_q));
++			return;
++		}
++		struct EditCommunityState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			PeerId peerId = 0;
++			QString chatId;
++			QString newTitle;
++			QString newAbout;
++			bool hasTitle = false;
++			bool hasAbout = false;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<EditCommunityState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = channel->id;
++		state->chatId = QString::number(channel->id.value);
++		state->newTitle = newTitle;
++		state->newAbout = newAbout;
++		state->hasTitle = hasTitle;
++		state->hasAbout = hasAbout;
++		const auto finishError = [=](const QString &message) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(message));
++		};
++		const auto finishOk = [=]() {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			const auto strong = state->session.get();
++			if (!strong) {
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			const auto peerNow =
++				strong->data().peer(state->peerId).get();
++			auto response = QJsonObject();
++			response.insert(u"edited"_q, true);
++			response.insert(u"chat_id"_q, state->chatId);
++			response.insert(
++				u"title"_q,
++				peerNow ? peerNow->name() : QString());
++			response.insert(
++				u"about"_q,
++				peerNow ? peerNow->about() : QString());
++			if (state->hasTitle) {
++				response.insert(u"title_updated"_q, true);
++			}
++			if (state->hasAbout) {
++				response.insert(u"about_updated"_q, true);
++			}
++			state->done(Ok(response));
++		};
++		const auto sendAbout = [=]() {
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			const auto peerNow =
++				strong->data().peer(state->peerId).get();
++			strong->api().request(MTPmessages_EditChatAbout(
++				peerNow->input(),
++				MTP_string(state->newAbout)
++			)).done([=](const MTPBool &) {
++				if (state->finished) {
++					return;
++				}
++				const auto strongNow = state->session.get();
++				if (strongNow) {
++					if (const auto peerFinal = strongNow->data()
++							.peer(state->peerId).get()) {
++						peerFinal->setAbout(state->newAbout);
++					}
++				}
++				finishOk();
++			}).fail([=](const MTP::Error &failError) {
++				if (state->finished) {
++					return;
++				}
++				if (failError.type()
++					== u"CHAT_ABOUT_NOT_MODIFIED"_q) {
++					const auto strongNow = state->session.get();
++					if (strongNow) {
++						if (const auto peerFinal = strongNow->data()
++								.peer(state->peerId).get()) {
++							peerFinal->setAbout(state->newAbout);
++						}
++					}
++					finishOk();
++					return;
++				}
++				finishError(
++					u"Edit community about failed: "_q
++					+ failError.type());
++			}).send();
++		};
++		const auto sendTitle = [=]() {
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			const auto peerNow =
++				strong->data().peer(state->peerId).get();
++			const auto channelNow = peerNow->asChannel();
++			if (!channelNow) {
++				finishError(u"Community not found."_q);
++				return;
++			}
++			const auto onTitleDone = [=]() {
++				if (state->hasAbout) {
++					sendAbout();
++				} else {
++					finishOk();
++				}
++			};
++			strong->api().request(MTPchannels_EditTitle(
++				channelNow->inputChannel(),
++				MTP_string(state->newTitle)
++			)).done([=](const MTPUpdates &result) {
++				if (state->finished) {
++					return;
++				}
++				const auto strongNow = state->session.get();
++				if (strongNow) {
++					strongNow->api().applyUpdates(result);
++				}
++				onTitleDone();
++			}).fail([=](const MTP::Error &failError) {
++				if (state->finished) {
++					return;
++				}
++				const auto &type = failError.type();
++				if (type == u"CHAT_NOT_MODIFIED"_q
++					|| type == u"CHAT_TITLE_NOT_MODIFIED"_q) {
++					const auto strongNow = state->session.get();
++					if (strongNow) {
++						if (const auto peerFinal = strongNow->data()
++								.peer(state->peerId).get()) {
++							if (const auto channelFinal =
++									peerFinal->asChannel()) {
++								channelFinal->setName(
++									state->newTitle,
++									channelFinal
++										->editableUsername());
++							}
++						}
++					}
++					onTitleDone();
++					return;
++				}
++				finishError(
++					u"Edit community title failed: "_q + type);
++			}).send();
++		};
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishError(u"Editing community timed out."_q);
++		});
++		if (state->hasTitle) {
++			sendTitle();
++		} else {
++			sendAbout();
++		}
++		return;
++	}
++	// Commands below only need the community channel.
++	auto channel = (ChannelData*)nullptr;
++	if (!ParseCommunityArg(args, session, &channel, &error)) {
++		done(Error(error));
++		return;
++	}
++	if (name == u"set_community_collapsed"_q) {
++		const auto collapsedValue = args.value(u"collapsed"_q);
++		if (!collapsedValue.isBool()) {
++			done(Error(u"collapsed is required and must be a boolean."_q));
++			return;
++		}
++		const auto collapsed = collapsedValue.toBool();
++		session->api().communities().toggleCollapsedInDialogs(
++			channel,
++			collapsed);
++		auto response = QJsonObject();
++		response.insert(u"updated"_q, true);
++		response.insert(u"chat_id"_q, QString::number(channel->id.value));
++		response.insert(u"collapsed"_q, collapsed);
++		done(Ok(response));
++		return;
++	}
++	const auto communityId = QString::number(channel->id.value);
++	const auto communityTitle = channel->name();
++	struct CommunityActionState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString communityId;
++		QString communityTitle;
++		QString action;
++		QString peerId;
++		QString peerTitle;
++		bool requestCreated = false;
++		bool finished = false;
++	};
++	const auto finishActionError =
++		[=](const std::shared_ptr<CommunityActionState> &state,
++			const QString &message) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(message));
++		};
++	const auto startAction = [&](const QString &action,
++			const QString &peerId,
++			const QString &peerTitle) {
++		const auto state = std::make_shared<CommunityActionState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->communityId = communityId;
++		state->communityTitle = communityTitle;
++		state->action = action;
++		state->peerId = peerId;
++		state->peerTitle = peerTitle;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishActionError(state, u"Community action timed out."_q);
++		});
++		return state;
++	};
++	if (name == u"add_community_chat"_q
++		|| name == u"remove_community_chat"_q) {
++		auto peer = (PeerData*)nullptr;
++		if (!ParsePeerArg(args, session, u"chat"_q, &peer, &error)) {
++			done(Error(error));
++			return;
++		}
++		auto visible = true;
++		if (name == u"add_community_chat"_q
++			&& !ParseBool(args, u"visible"_q, true, &visible, &error)) {
++			done(Error(error));
++			return;
++		}
++		const auto state = startAction(
++			name == u"add_community_chat"_q
++				? u"added"_q
++				: u"removed"_q,
++			QString::number(peer->id.value),
++			peer->name());
++		const auto onDone = [=]() {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			auto response = QJsonObject();
++			response.insert(u"updated"_q, true);
++			response.insert(state->action, true);
++			response.insert(u"community_id"_q, state->communityId);
++			response.insert(u"chat_id"_q, state->peerId);
++			response.insert(u"title"_q, state->peerTitle);
++			if (state->requestCreated) {
++				response.insert(u"request_created"_q, true);
++			}
++			state->done(Ok(response));
++		};
++		const auto onFail = [=](const QString &failError) {
++			if (state->finished) {
++				return;
++			}
++			if (name == u"add_community_chat"_q
++				&& failError == u"COMMUNITY_REQUEST_CREATED"_q) {
++				state->requestCreated = true;
++				onDone();
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Community peer link failed: "_q + failError));
++		};
++		if (name == u"add_community_chat"_q) {
++			session->api().communities().addPeerLink(
++				channel,
++				peer,
++				visible,
++				onDone,
++				onFail);
++		} else {
++			session->api().communities().removePeerLink(
++				channel,
++				peer,
++				onDone,
++				onFail);
++		}
++		return;
++	}
++	if (name == u"approve_community_request"_q
++		|| name == u"decline_community_request"_q) {
++		auto peer = (PeerData*)nullptr;
++		if (!ParsePeerArg(args, session, u"chat"_q, &peer, &error)) {
++			done(Error(error));
++			return;
++		}
++		const auto reject = (name == u"decline_community_request"_q);
++		const auto state = startAction(
++			reject ? u"declined"_q : u"approved"_q,
++			QString::number(peer->id.value),
++			peer->name());
++		session->api().communities().togglePeerLinkRequestApproval(
++			channel,
++			peer,
++			reject,
++			[=]() {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				auto response = QJsonObject();
++				response.insert(u"updated"_q, true);
++				response.insert(state->action, true);
++				response.insert(u"community_id"_q, state->communityId);
++				response.insert(u"chat_id"_q, state->peerId);
++				response.insert(u"title"_q, state->peerTitle);
++				state->done(Ok(response));
++			},
++			[=](const QString &failError) {
++				finishActionError(
++					state,
++					u"Community request approval failed: "_q
++					+ failError);
++			});
++		return;
++	}
++	if (name == u"approve_all_community_requests"_q
++		|| name == u"decline_all_community_requests"_q) {
++		const auto reject =
++			(name == u"decline_all_community_requests"_q);
++		const auto state = startAction(
++			reject ? u"declined_all"_q : u"approved_all"_q,
++			QString(),
++			QString());
++		session->api().communities().toggleAllPeerLinkRequestApproval(
++			channel,
++			reject,
++			[=]() {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				auto response = QJsonObject();
++				response.insert(u"updated"_q, true);
++				response.insert(state->action, true);
++				response.insert(u"community_id"_q, state->communityId);
++				response.insert(u"title"_q, state->communityTitle);
++				state->done(Ok(response));
++			},
++			[=](const QString &failError) {
++				finishActionError(
++					state,
++					u"Community requests update failed: "_q
++					+ failError);
++			});
++		return;
++	}
++	// ban / unban participant
++	const auto userValue = args.value(u"user"_q);
++	if (!userValue.isString()
++		|| userValue.toString().trimmed().isEmpty()) {
++		done(Error(u"user is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto unban = (name == u"unban_community_participant"_q);
++	const auto state = startAction(
++		unban ? u"unbanned"_q : u"banned"_q,
++		QString(),
++		QString());
++	ResolveUsersList(
++		session,
++		QStringList{ userValue.toString().trimmed() },
++		[=](std::vector<not_null<UserData*>> resolved,
++			const QString &resolveError) {
++			if (state->finished) {
++				return;
++			}
++			if (!resolveError.isEmpty()) {
++				finishActionError(state, resolveError);
++				return;
++			}
++			if (resolved.empty()) {
++				finishActionError(
++					state,
++					u"User not found: "_q
++					+ userValue.toString().trimmed());
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishActionError(state, u"Session was closed."_q);
++				return;
++			}
++			const auto communityNow =
++				strong->data().channelLoaded(peerToChannel(channel->id));
++			if (!communityNow || !communityNow->isCommunity()) {
++				finishActionError(
++					state,
++					u"Community not found: "_q
++					+ QString::number(channel->id.value));
++				return;
++			}
++			const auto participant = resolved.front();
++			state->peerId = QString::number(participant->id.value);
++			state->peerTitle = participant->name();
++			strong->api().communities().toggleParticipantBanned(
++				communityNow,
++				participant,
++				unban,
++				[=]() {
++					if (state->finished) {
++						return;
++					}
++					state->finished = true;
++					auto response = QJsonObject();
++					response.insert(u"updated"_q, true);
++					response.insert(state->action, true);
++					response.insert(
++						u"community_id"_q,
++						state->communityId);
++					response.insert(u"user_id"_q, state->peerId);
++					response.insert(u"name"_q, state->peerTitle);
++					state->done(Ok(response));
++				},
++				[=](const QString &failError) {
++					finishActionError(
++						state,
++						u"Community participant update failed: "_q
++						+ failError);
++				});
++		});
++}
++
++void RunBotCommandsCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto scopeName = u"default"_q;
++	const auto scopeValue = args.value(u"scope"_q);
++	if (!scopeValue.isUndefined() && !scopeValue.isNull()) {
++		if (!scopeValue.isString()) {
++			done(Error(u"scope must be a string."_q));
++			return;
++		}
++		scopeName = scopeValue.toString().trimmed().toLower();
++	}
++	auto scope = MTPBotCommandScope();
++	auto peer = (PeerData*)nullptr;
++	auto user = (UserData*)nullptr;
++	if (scopeName == u"default"_q
++		|| scopeName == u"all_private_chats"_q
++		|| scopeName == u"users"_q) {
++		scope = (scopeName == u"users"_q
++			|| scopeName == u"all_private_chats"_q)
++			? MTP_botCommandScopeUsers()
++			: MTP_botCommandScopeDefault();
++	} else if (scopeName == u"chats"_q
++		|| scopeName == u"all_group_chats"_q) {
++		scope = MTP_botCommandScopeChats();
++	} else if (scopeName == u"chat_admins"_q
++		|| scopeName == u"all_chat_administrators"_q) {
++		scope = MTP_botCommandScopeChatAdmins();
++	} else if (scopeName == u"peer"_q
++		|| scopeName == u"peer_admins"_q
++		|| scopeName == u"peer_user"_q) {
++		const auto chatValue = args.value(u"chat"_q);
++		if (!chatValue.isString()
++			|| chatValue.toString().trimmed().isEmpty()) {
++			done(Error(
++				u"chat is required for scope="_q + scopeName));
++			return;
++		}
++		peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		if (scopeName == u"peer_user"_q) {
++			const auto userValue = args.value(u"user"_q);
++			if (!userValue.isString()
++				|| userValue.toString().trimmed().isEmpty()) {
++				done(Error(
++					u"user is required for scope=peer_user."_q));
++				return;
++			}
++			const auto found = FindPeer(session, userValue.toString());
++			if (!found || !found->isUser()) {
++				done(Error(
++					u"User not found: "_q
++					+ userValue.toString()));
++				return;
++			}
++			user = found->asUser();
++			scope = MTP_botCommandScopePeerUser(
++				peer->input(),
++				user->inputUser());
++		} else if (scopeName == u"peer_admins"_q) {
++			scope = MTP_botCommandScopePeerAdmins(peer->input());
++		} else {
++			scope = MTP_botCommandScopePeer(peer->input());
++		}
++	} else {
++		done(Error(
++			u"scope must be one of: default, users, chats, "
++			u"chat_admins, peer, peer_admins, peer_user."_q));
++		return;
++	}
++	auto langCode = QString();
++	const auto langValue = args.value(u"lang_code"_q);
++	if (!langValue.isUndefined() && !langValue.isNull()) {
++		if (!langValue.isString()) {
++			done(Error(u"lang_code must be a string."_q));
++			return;
++		}
++		langCode = langValue.toString().trimmed();
++	}
++	struct BotCommandsState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString scope;
++		QString langCode;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<BotCommandsState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->scope = scopeName;
++	state->langCode = langCode;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Bot commands request timed out."_q));
++	});
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	if (name == u"get_bot_commands"_q) {
++		session->api().request(MTPbots_GetBotCommands(
++			scope,
++			MTP_string(langCode)
++		)).done([=](const MTPVector<MTPBotCommand> &result) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			auto commands = QJsonArray();
++			for (const auto &item : result.v) {
++				const auto parsed = Data::BotCommandFromTL(item);
++				auto object = QJsonObject();
++				object.insert(u"command"_q, parsed.command);
++				object.insert(u"description"_q, parsed.description);
++				if (parsed.ephemeral) {
++					object.insert(u"ephemeral"_q, true);
++				}
++				commands.append(object);
+ 			}
+-			ApplyUpdatesDeferred(strongNow, result);
+-			FinishDeleteDialogOk(state);
++			auto response = QJsonObject();
++			response.insert(u"scope"_q, state->scope);
++			response.insert(u"lang_code"_q, state->langCode);
++			response.insert(u"commands"_q, commands);
++			response.insert(u"count"_q, int(commands.size()));
++			state->done(Ok(response));
+ 		}).fail([=](const MTP::Error &failError) {
+ 			if (state->finished) {
+ 				return;
+ 			}
+-			if (failError.type() == u"USER_NOT_PARTICIPANT"_q) {
+-				FinishDeleteDialogOk(state);
++			state->finished = true;
++			state->done(Error(
++				u"Get bot commands failed: "_q
++				+ failError.type()));
++		}).send();
++		return;
++	}
++	if (name == u"reset_bot_commands"_q) {
++		session->api().request(MTPbots_ResetBotCommands(
++			scope,
++			MTP_string(langCode)
++		)).done([=](const MTPBool &) {
++			if (state->finished) {
+ 				return;
+ 			}
+-			FinishDeleteDialogError(
+-				state,
+-				u"Delete dialog failed: "_q + failError.type());
++			state->finished = true;
++			auto response = QJsonObject();
++			response.insert(u"reset"_q, true);
++			response.insert(u"scope"_q, state->scope);
++			response.insert(u"lang_code"_q, state->langCode);
++			state->done(Ok(response));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Reset bot commands failed: "_q
++				+ failError.type()));
+ 		}).send();
+ 		return;
+ 	}
+-	ContinueDeleteDialog(state);
++	// set_bot_commands
++	const auto commandsValue = args.value(u"commands"_q);
++	if (!commandsValue.isArray()) {
++		finishError(
++			u"commands is required and must be an array of objects."_q);
++		return;
++	}
++	const auto array = commandsValue.toArray();
++	if (array.size() > 100) {
++		finishError(u"commands must contain at most 100 entries."_q);
++		return;
++	}
++	auto list = QVector<MTPBotCommand>();
++	list.reserve(array.size());
++	using Flag = MTPDbotCommand::Flag;
++	for (auto i = 0; i != array.size(); ++i) {
++		const auto raw = array[i];
++		const auto prefix = u"commands["_q
++			+ QString::number(i)
++			+ u"]"_q;
++		if (!raw.isObject()) {
++			finishError(prefix + u" must be an object."_q);
++			return;
++		}
++		const auto object = raw.toObject();
++		const auto commandValue = object.value(u"command"_q);
++		if (!commandValue.isString()
++			|| commandValue.toString().trimmed().isEmpty()) {
++			finishError(
++				prefix + u".command must be a non-empty string."_q);
++			return;
++		}
++		auto command = commandValue.toString().trimmed();
++		if (command.startsWith('/')) {
++			command = command.mid(1);
++		}
++		if (command.isEmpty()) {
++			finishError(
++				prefix + u".command must be a non-empty string."_q);
++			return;
++		}
++		const auto descriptionValue = object.value(u"description"_q);
++		if (!descriptionValue.isString()) {
++			finishError(
++				prefix + u".description must be a string."_q);
++			return;
++		}
++		auto ephemeral = false;
++		if (!ParseBool(
++				object,
++				u"ephemeral"_q,
++				false,
++				&ephemeral,
++				&error)) {
++			finishError(prefix + u": "_q + error);
++			return;
++		}
++		const auto flags = ephemeral ? Flag::f_ephemeral : Flag();
++		list.push_back(MTP_botCommand(
++			MTP_flags(flags),
++			MTP_string(command),
++			MTP_string(descriptionValue.toString())));
++	}
++	session->api().request(MTPbots_SetBotCommands(
++		scope,
++		MTP_string(langCode),
++		MTP_vector<MTPBotCommand>(list)
++	)).done([=](const MTPBool &) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = QJsonObject();
++		response.insert(u"updated"_q, true);
++		response.insert(u"scope"_q, state->scope);
++		response.insert(u"lang_code"_q, state->langCode);
++		response.insert(u"count"_q, int(list.size()));
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Set bot commands failed: "_q + failError.type()));
++	}).send();
+ }
+ 
+ 
+@@ -12651,6 +15830,47 @@ void ExecuteExtendedCommands(
+ 		RunDeleteDialogCommand(args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"create_folder"_q
++		|| name == u"update_folder"_q
++		|| name == u"delete_folder"_q
++		|| name == u"reorder_folders"_q) {
++		RunFolderCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"add_chat_to_folder"_q
++		|| name == u"remove_chat_from_folder"_q) {
++		RunFolderChatCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"block_user"_q
++		|| name == u"unblock_user"_q
++		|| name == u"list_blocked"_q) {
++		RunBlockCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"create_community"_q
++		|| name == u"edit_community"_q
++		|| name == u"delete_community"_q
++		|| name == u"add_community_chat"_q
++		|| name == u"remove_community_chat"_q
++		|| name == u"set_community_collapsed"_q
++		|| name == u"get_community_peer_link_requests"_q
++		|| name == u"approve_community_request"_q
++		|| name == u"decline_community_request"_q
++		|| name == u"approve_all_community_requests"_q
++		|| name == u"decline_all_community_requests"_q
++		|| name == u"ban_community_participant"_q
++		|| name == u"unban_community_participant"_q
++		|| name == u"get_community_participant_chats"_q) {
++		RunCommunityCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"get_bot_commands"_q
++		|| name == u"set_bot_commands"_q
++		|| name == u"reset_bot_commands"_q) {
++		RunBotCommandsCommand(name, args, std::move(done));
++		return;
++	}
+ 	if (name == u"edit_message_media"_q) {
+ 		RunEditMediaCommand(name, args, std::move(done));
+ 		return;
+@@ -18524,6 +21744,7 @@ void ExecuteExtendedCommands(
+ 			QVector<MTPInputUser> users;
+ 			QJsonArray missing;
+ 			int pending = 0;
++			int beforeCount = -1;
+ 			bool selfSkipped = false;
+ 			bool finished = false;
+ 		};
+@@ -18534,6 +21755,11 @@ void ExecuteExtendedCommands(
+ 		state->chatId = QString::number(peer->id.value);
+ 		state->title = peer->name();
+ 		state->type = PeerType(peer);
++		if (const auto channel = peer->asChannel()) {
++			if (channel->membersCountKnown()) {
++				state->beforeCount = channel->membersCount();
++			}
++		}
+ 		const auto finishError = [=](const QString &message) {
+ 			if (state->finished) {
+ 				return;
+@@ -18546,6 +21772,16 @@ void ExecuteExtendedCommands(
+ 				return;
+ 			}
+ 			state->finished = true;
++			const auto strongNow = state->session.get();
++			const auto added = int(state->userIds.size())
++				- int(state->missing.size());
++			if (strongNow && added > 0) {
++				EventHub::Instance().notifyMemberChanged(
++					strongNow,
++					state->peerId,
++					added,
++					state->beforeCount);
++			}
+ 			auto response = QJsonObject();
+ 			response.insert(u"added"_q, true);
+ 			response.insert(u"chat_id"_q, state->chatId);
+@@ -18748,6 +21984,7 @@ void ExecuteExtendedCommands(
+ 			QString title;
+ 			QString type;
+ 			bool revokeHistory = false;
++			int beforeCount = -1;
+ 			bool finished = false;
+ 		};
+ 		const auto state = std::make_shared<RemoveMemberState>();
+@@ -18758,6 +21995,11 @@ void ExecuteExtendedCommands(
+ 		state->title = peer->name();
+ 		state->type = PeerType(peer);
+ 		state->revokeHistory = revokeHistory;
++		if (const auto channel = peer->asChannel()) {
++			if (channel->membersCountKnown()) {
++				state->beforeCount = channel->membersCount();
++			}
++		}
+ 		const auto finishError = [=](const QString &message) {
+ 			if (state->finished) {
+ 				return;
+@@ -18813,6 +22055,11 @@ void ExecuteExtendedCommands(
+ 					state->finished = true;
+ 					const auto strongNow = state->session.get();
+ 					if (strongNow) {
++						EventHub::Instance().notifyMemberChanged(
++							strongNow,
++							state->peerId,
++							-1,
++							state->beforeCount);
+ 						if (const auto peerFinal =
+ 								strongNow->data().peer(
+ 									state->peerId).get()) {
+@@ -22942,6 +26189,7 @@ void ExecuteExtendedCommands(
+ 					}
+ 					photo.match([](const MTPDphotoEmpty &) {
+ 					}, [&](const MTPDphoto &data) {
++						session->data().processPhoto(data);
+ 						lastId = data.vid().v;
+ 					});
+ 					photos.append(object);
+@@ -23508,6 +26756,115 @@ void ExecuteExtendedCommands(
+ 			pathValue.toString().trimmed(),
+ 			overwrite,
+ 			std::move(done));
++	} else if (name == u"get_peer_photo"_q) {
++		auto error = QString();
++		const auto session = LookupSession(args, &error);
++		if (!session) {
++			done(Error(error));
++			return;
++		}
++		const auto chatValue = args.value(u"chat"_q);
++		if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++			done(Error(u"chat is required and must be a non-empty string."_q));
++			return;
++		}
++		const auto pathValue = args.value(u"output_path"_q);
++		if (!pathValue.isString()
++			|| pathValue.toString().trimmed().isEmpty()) {
++			done(Error(
++				u"output_path is required and must be a non-empty "
++				u"string."_q));
++			return;
++		}
++		auto overwrite = false;
++		if (!ParseBool(
++				args,
++				u"overwrite"_q,
++				false,
++				&overwrite,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		const auto peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		DownloadPeerPhotoFile(
++			session,
++			peer,
++			pathValue.toString().trimmed(),
++			overwrite,
++			std::move(done));
++	} else if (name == u"download_user_photo"_q) {
++		auto error = QString();
++		const auto session = LookupSession(args, &error);
++		if (!session) {
++			done(Error(error));
++			return;
++		}
++		const auto photoValue = args.value(u"photo_id"_q);
++		if (photoValue.isUndefined() || photoValue.isNull()) {
++			done(Error(
++				u"photo_id is required and must be a positive integer."_q));
++			return;
++		}
++		auto photoId = qint64(0);
++		if (!ParseInt64Arg(
++				args,
++				u"photo_id"_q,
++				0,
++				1,
++				0x7FFF'FFFF'FFFF'FFFFLL,
++				&photoId,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		const auto pathValue = args.value(u"output_path"_q);
++		if (!pathValue.isString()
++			|| pathValue.toString().trimmed().isEmpty()) {
++			done(Error(
++				u"output_path is required and must be a non-empty "
++				u"string."_q));
++			return;
++		}
++		auto overwrite = false;
++		if (!ParseBool(args, u"overwrite"_q, false, &overwrite, &error)) {
++			done(Error(error));
++			return;
++		}
++		auto user = (UserData*)nullptr;
++		const auto userValue = args.value(u"user"_q);
++		if (!userValue.isUndefined() && !userValue.isNull()) {
++			if (!userValue.isString()
++				|| userValue.toString().trimmed().isEmpty()) {
++				done(Error(u"user must be a chat id or @username."_q));
++				return;
++			}
++			const auto peer = FindPeer(session, userValue.toString());
++			if (!peer) {
++				done(Error(
++					u"User not found in the loaded chat list: "_q
++					+ userValue.toString()));
++				return;
++			}
++			user = peer->asUser();
++			if (!user) {
++				done(Error(u"user must be a user."_q));
++				return;
++			}
++		}
++		DownloadUserPhotoFile(
++			session,
++			user,
++			PhotoId(photoId),
++			pathValue.toString().trimmed(),
++			overwrite,
++			std::move(done));
+ 	} else if (name == u"send_photo"_q || name == u"send_document"_q) {
+ 		const auto isPhoto = (name == u"send_photo"_q);
+ 		auto error = QString();
+@@ -24097,6 +27454,7 @@ void ExecuteExtendedCommands(
+ 			QString title;
+ 			QString type;
+ 			bool approved = false;
++			int beforeCount = -1;
+ 			bool finished = false;
+ 		};
+ 		const auto state = std::make_shared<JoinRequestState>();
+@@ -24107,6 +27465,11 @@ void ExecuteExtendedCommands(
+ 		state->title = peer->name();
+ 		state->type = PeerType(peer);
+ 		state->approved = approved;
++		if (const auto channel = peer->asChannel()) {
++			if (channel->membersCountKnown()) {
++				state->beforeCount = channel->membersCount();
++			}
++		}
+ 		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
+ 			if (state->finished) {
+ 				return;
+@@ -24168,6 +27531,13 @@ void ExecuteExtendedCommands(
+ 						return;
+ 					}
+ 					strongNow->api().applyUpdates(result);
++					if (state->approved) {
++						EventHub::Instance().notifyMemberChanged(
++							strongNow,
++							state->peerId,
++							1,
++							state->beforeCount);
++					}
+ 					auto response = QJsonObject();
+ 					response.insert(u"approved"_q, state->approved);
+ 					response.insert(u"declined"_q, !state->approved);
+@@ -26134,14 +29504,27 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			const auto list = (folderId == 0)
+ 				? session->data().chatsList().get()
+ 				: filters.chatsList(FilterId(folderId)).get();
+-			auto chats = QJsonArray();
+-			auto matched = 0;
+-			auto added = 0;
++			// Pinned chats of a folder are stored in a separate pinned list
++			// and are not part of the main filtered list, so merge them first.
++			auto seen = base::flat_set<PeerId>();
++			auto ordered = std::vector<not_null<History*>>();
++			for (const auto &key : list->pinned()->order()) {
++				if (const auto history = key.history()) {
++					if (seen.emplace(history->peer->id).second) {
++						ordered.push_back(history);
++					}
++				}
++			}
+ 			for (const auto &row : list->indexed()->all()) {
+ 				const auto history = row ? row->history() : nullptr;
+-				if (!history) {
+-					continue;
++				if (history && seen.emplace(history->peer->id).second) {
++					ordered.push_back(history);
+ 				}
++			}
++			auto chats = QJsonArray();
++			auto matched = 0;
++			auto added = 0;
++			for (const auto &history : ordered) {
+ 				const auto peer = history->peer;
+ 				if (!typeFilter.isEmpty()
+ 					&& PeerType(peer) != typeFilter) {
+@@ -26157,7 +29540,7 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 					}
+ 				}
+ 				if (matched >= offset && added < limit) {
+-					chats.append(SerializeChat(row));
++					chats.append(SerializeChatHistory(history));
+ 					++added;
+ 				}
+ 				++matched;
+@@ -26841,6 +30224,105 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 		state->done = std::move(done);
+ 		state->chatId = QString::number(peer->id.value);
+ 		state->storyId = storyId;
++		if (peer->isSelf()) {
++			using Flag = MTPstories_GetStoryViewsList::Flag;
++			session->api().request(MTPstories_GetStoryViewsList(
++				MTP_flags(Flag::f_reactions_first),
++				peer->input(),
++				MTPstring(),
++				MTP_int(storyId),
++				MTP_string(offset),
++				MTP_int(limit)
++			)).done([=](const MTPstories_StoryViewsList &result) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				const auto strong = state->session.get();
++				if (!strong) {
++					state->done(Error(
++						u"Session was closed while loading story "
++						u"reactions."_q));
++					return;
++				}
++				const auto &data = result.data();
++				strong->data().processUsers(data.vusers());
++				strong->data().processChats(data.vchats());
++				auto reactions = QJsonArray();
++				for (const auto &view : data.vviews().v) {
++					auto entry = QJsonObject();
++					view.match([&](const MTPDstoryView &viewData) {
++						const auto reaction = viewData.vreaction();
++						if (!reaction) {
++							return;
++						}
++						entry.insert(u"kind"_q, u"reaction"_q);
++						if (const auto reactor = strong->data().peer(
++								peerFromUser(viewData.vuser_id()))) {
++							AppendPeerFields(entry, reactor);
++						}
++						entry.insert(
++							u"date"_q,
++							int(viewData.vdate().v));
++						InsertReactionFields(
++							entry,
++							Data::ReactionFromMTP(*reaction));
++					}, [&](const MTPDstoryViewPublicForward &) {
++						entry.insert(u"kind"_q, u"forward"_q);
++					}, [&](const MTPDstoryViewPublicRepost &viewData) {
++						entry.insert(u"kind"_q, u"repost"_q);
++						const auto peerId = peerFromMTP(
++							viewData.vpeer_id());
++						if (const auto reposter =
++								strong->data().peer(peerId).get()) {
++							AppendPeerFields(entry, reposter);
++						} else {
++							entry.insert(
++								u"peer_id"_q,
++								QString::number(peerId.value));
++						}
++					});
++					if (!entry.isEmpty()) {
++						reactions.append(entry);
++					}
++				}
++				auto response = QJsonObject();
++				response.insert(u"chat_id"_q, state->chatId);
++				response.insert(u"story_id"_q, state->storyId);
++				response.insert(u"reactions"_q, reactions);
++				response.insert(u"count"_q, int(reactions.size()));
++				response.insert(
++					u"total"_q,
++					int(data.vreactions_count().v)
++						+ int(data.vforwards_count().v));
++				if (const auto next = data.vnext_offset()) {
++					const auto nextOffset = qs(*next);
++					if (!nextOffset.isEmpty()) {
++						response.insert(
++							u"next_offset"_q,
++							nextOffset);
++					}
++				}
++				state->done(Ok(response));
++			}).fail([=](const MTP::Error &failError) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				state->done(Error(
++					u"Failed to load story reactions: "_q
++					+ failError.type()));
++			}).send();
++			QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				state->done(Error(
++					u"Loading story reactions timed out."_q));
++			});
++			return;
++		}
+ 		using Flag = MTPstories_GetStoryReactionsList::Flag;
+ 		auto flags = MTPstories_GetStoryReactionsList::Flags(0);
+ 		if (!offset.isEmpty()) {
+-- 
+2.54.0.windows.1
+

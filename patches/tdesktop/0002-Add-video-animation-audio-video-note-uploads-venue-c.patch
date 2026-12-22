@@ -1,0 +1,1059 @@
+From 786a91be322b37806143ee114d249f842fa845be Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Mon, 21 Dec 2026 18:43:17 +0800
+Subject: [PATCH 02/30] Add video/animation/audio/video-note uploads, venue,
+ contacts APIs and spoiler support
+
+---
+ Telegram/SourceFiles/control/control_api.cpp  | 889 +++++++++++++++++-
+ .../SourceFiles/storage/localimageloader.cpp  |   3 -
+ 2 files changed, 884 insertions(+), 8 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 5c8a9ecae5..7a579209d3 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -28,6 +28,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ #include "config.h"
+ #include "core/application.h"
+ #include "core/core_cloud_password.h"
++#include "core/mime_type.h"
+ #include "core/utils.h"
+ #include "core/version.h"
+ #include "data/business/data_shortcut_messages.h"
+@@ -3244,6 +3245,53 @@ void SendLocalFile(
+ 		});
+ }
+ 
++void SendLocalRoundVideo(
++		Main::Session *session,
++		PeerData *peer,
++		History *history,
++		Api::SendAction action,
++		QByteArray content,
++		crl::time duration,
++		bool scheduled,
++		int scheduleDate,
++		Callback done) {
++	auto previousScheduled = std::vector<FullMsgId>();
++	if (scheduled) {
++		previousScheduled = session->scheduledMessages()
++			.list(history)
++			.ids;
++	}
++	const auto state = std::make_shared<LocalEchoWatch>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->peerId = peer->id;
++	state->chatId = QString::number(peer->id.value);
++	state->kind = u"video_note"_q;
++	state->scheduled = scheduled;
++	state->scheduleDate = scheduleDate;
++	state->record = SendTracker::Instance().create(
++		session,
++		peer->id,
++		u"video_note"_q,
++		scheduled,
++		scheduleDate);
++	state->done = std::move(done);
++	const auto bytes = std::make_shared<QByteArray>(std::move(content));
++	StartLocalEchoWatch(
++		state,
++		session,
++		history,
++		previousScheduled,
++		[bytes, session, duration, action] {
++			session->api().sendVoiceMessage(
++				*bytes,
++				{},
++				duration,
++				true,
++				nullptr,
++				action);
++		});
++}
++
+ void SendExistingMediaItem(
+ 		Main::Session *session,
+ 		PeerData *peer,
+@@ -7735,6 +7783,676 @@ void ExecutePasskeyRegisterCommand(
+ 	}
+ }
+ 
++[[nodiscard]] bool ParseExtraSendCaption(
++		const QJsonObject &args,
++		QString *caption,
++		TextWithTags::Tags *tags,
++		QString *error) {
++	const auto value = args.value(u"caption"_q);
++	if (!value.isUndefined() && !value.isNull()) {
++		if (!value.isString()) {
++			*error = u"caption must be a string."_q;
++			return false;
++		}
++		*caption = value.toString();
++	}
++	if (caption->size() > kMaxMessageText) {
++		*error = u"caption is too long (maximum is "_q
++			+ QString::number(kMaxMessageText)
++			+ u" characters)."_q;
++		return false;
++	}
++	return ParseMessageTags(args, *caption, tags, error);
++}
++
++void RunExtraLocalSend(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	auto path = QString();
++	if (!ParseLocalFile(args, &path, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto replyToId = 0;
++	if (!ParseInt(
++			args,
++			u"reply_to_id"_q,
++			0,
++			0,
++			0x7FFFFFFF,
++			&replyToId,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	const auto history = session->data().history(peer);
++	auto action = Api::SendAction(history);
++	if (replyToId > 0) {
++		action.replyTo = FullReplyTo{
++			.messageId = FullMsgId(peer->id, MsgId(replyToId)),
++		};
++	}
++	auto scheduled = false;
++	auto scheduleDate = 0;
++	if (!ParseSendOptions(
++			args,
++			&action,
++			&scheduled,
++			&scheduleDate,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto isVideoNote = (name == u"send_video_note"_q);
++	auto caption = QString();
++	auto tags = TextWithTags::Tags();
++	if (!isVideoNote
++		&& !ParseExtraSendCaption(args, &caption, &tags, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto spoiler = false;
++	if (!isVideoNote
++		&& !ParseBool(args, u"spoiler"_q, false, &spoiler, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto info = FileLoadTask::ReadMediaInformation(
++		path,
++		QByteArray(),
++		Core::MimeTypeForFile(QFileInfo(path)).name());
++	auto file = Ui::PreparedFile(path);
++	auto kind = QString();
++	auto mediaType = SendMediaType::File;
++	if (name == u"send_video"_q) {
++		const auto video = info
++			? std::get_if<Ui::PreparedFileInformation::Video>(
++				&info->media)
++			: nullptr;
++		if (!video) {
++			done(Error(
++				u"Video file must be a supported video format "
++				u"(mp4, mov, m4v, webm)."_q));
++			return;
++		}
++		file.type = Ui::PreparedFile::Type::Video;
++		file.information = std::move(info);
++		mediaType = SendMediaType::Photo;
++		kind = u"video"_q;
++	} else if (name == u"send_animation"_q) {
++		const auto image = info
++			? std::get_if<Ui::PreparedFileInformation::Image>(
++				&info->media)
++			: nullptr;
++		const auto video = info
++			? std::get_if<Ui::PreparedFileInformation::Video>(
++				&info->media)
++			: nullptr;
++		if (image) {
++			if (!image->animated) {
++				done(Error(
++					u"Animation file must be an animated GIF "
++					u"or a video file."_q));
++				return;
++			}
++			file.type = Ui::PreparedFile::Type::Photo;
++		} else if (video) {
++			video->modifications.gif = true;
++			video->isGifv = true;
++			file.type = Ui::PreparedFile::Type::Video;
++		} else {
++			done(Error(
++				u"Animation file must be an animated GIF or a "
++				u"video file."_q));
++			return;
++		}
++		file.information = std::move(info);
++		mediaType = SendMediaType::Photo;
++		kind = u"animation"_q;
++	} else if (name == u"send_audio"_q) {
++		const auto song = info
++			? std::get_if<Ui::PreparedFileInformation::Song>(
++				&info->media)
++			: nullptr;
++		if (!song) {
++			done(Error(
++				u"Audio file must be a supported audio format "
++				u"(mp3, m4a, aac, ogg, opus, flac)."_q));
++			return;
++		}
++		const auto titleValue = args.value(u"title"_q);
++		if (!titleValue.isUndefined() && !titleValue.isNull()) {
++			if (!titleValue.isString()) {
++				done(Error(u"title must be a string."_q));
++				return;
++			}
++			song->title = titleValue.toString().trimmed();
++		}
++		const auto performerValue = args.value(u"performer"_q);
++		if (!performerValue.isUndefined() && !performerValue.isNull()) {
++			if (!performerValue.isString()) {
++				done(Error(u"performer must be a string."_q));
++				return;
++			}
++			song->performer = performerValue.toString().trimmed();
++		}
++		file.type = Ui::PreparedFile::Type::Music;
++		file.information = std::move(info);
++		mediaType = SendMediaType::File;
++		kind = u"audio"_q;
++	} else {
++		const auto video = info
++			? std::get_if<Ui::PreparedFileInformation::Video>(
++				&info->media)
++			: nullptr;
++		if (!video) {
++			done(Error(
++				u"Video note file must be a supported video "
++				u"format (mp4, mov, m4v, webm)."_q));
++			return;
++		}
++		if (QFileInfo(path).size() > 100LL * 1024 * 1024) {
++			done(Error(
++				u"Video note file is too large (maximum is 100 MB)."_q));
++			return;
++		}
++		auto source = QFile(path);
++		if (!source.open(QIODevice::ReadOnly)) {
++			done(Error(
++				u"Failed to read video note file: "_q + path));
++			return;
++		}
++		auto bytes = source.readAll();
++		source.close();
++		if (bytes.isEmpty()) {
++			done(Error(
++				u"Failed to read video note file: "_q + path));
++			return;
++		}
++		SendLocalRoundVideo(
++			session,
++			peer,
++			history,
++			std::move(action),
++			std::move(bytes),
++			video->duration,
++			scheduled,
++			scheduleDate,
++			std::move(done));
++		return;
++	}
++	if (!isVideoNote) {
++		file.caption = TextWithTags{
++			.text = caption,
++			.tags = std::move(tags),
++		};
++		file.spoiler = spoiler;
++	}
++	SendLocalFile(
++		session,
++		peer,
++		history,
++		std::move(action),
++		std::move(file),
++		mediaType,
++		kind,
++		scheduled,
++		scheduleDate,
++		std::move(done));
++}
++
++struct ContactRequestState {
++	base::weak_ptr<Main::Session> session;
++	Callback done;
++	bool finished = false;
++};
++
++void DeleteResolvedContact(
++		Main::Session *session,
++		not_null<UserData*> user,
++		Callback done) {
++	const auto state = std::make_shared<ContactRequestState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	const auto wasContact = user->isContact();
++	const auto userId = QString::number(peerToUser(user->id).bare);
++	const auto userName = user->name();
++	const auto userUsername = user->username();
++	session->api().request(MTPcontacts_DeleteContacts(
++		MTP_vector<MTPInputUser>(1, user->inputUser())
++	)).done([=](const MTPUpdates &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		strong->api().applyUpdates(result);
++		auto response = QJsonObject();
++		response.insert(u"deleted"_q, true);
++		response.insert(u"was_contact"_q, wasContact);
++		response.insert(u"user_id"_q, userId);
++		response.insert(u"user_name"_q, userName);
++		if (!userUsername.isEmpty()) {
++			response.insert(u"user_username"_q, userUsername);
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		finishError(u"Delete contact failed: "_q + failError.type());
++	}).send();
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finishError(u"Deleting contact timed out."_q);
++	});
++}
++
++void AddContactByUser(
++		Main::Session *session,
++		not_null<UserData*> user,
++		const QString &firstName,
++		const QString &lastName,
++		const QString &phone,
++		bool sharePhone,
++		Callback done) {
++	const auto state = std::make_shared<ContactRequestState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	const auto wasContact = user->isContact();
++	const auto userId = QString::number(peerToUser(user->id).bare);
++	const auto userUsername = user->username();
++	using Flag = MTPcontacts_AddContact::Flag;
++	session->api().request(MTPcontacts_AddContact(
++		MTP_flags(sharePhone
++			? Flag::f_add_phone_privacy_exception
++			: Flag(0)),
++		user->inputUser(),
++		MTP_string(firstName),
++		MTP_string(lastName),
++		MTP_string(phone),
++		MTPTextWithEntities()
++	)).done([=](const MTPUpdates &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		user->setName(
++			firstName,
++			lastName,
++			user->nameOrPhone,
++			user->editableUsername());
++		strong->api().applyUpdates(result);
++		auto response = QJsonObject();
++		response.insert(u"added"_q, true);
++		response.insert(u"mode"_q, u"user"_q);
++		response.insert(u"was_contact"_q, wasContact);
++		response.insert(u"share_phone"_q, sharePhone);
++		response.insert(u"user_id"_q, userId);
++		response.insert(u"user_name"_q, user->name());
++		if (!userUsername.isEmpty()) {
++			response.insert(u"user_username"_q, userUsername);
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		finishError(u"Add contact failed: "_q + failError.type());
++	}).send();
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finishError(u"Adding contact timed out."_q);
++	});
++}
++
++void AddContactByPhone(
++		Main::Session *session,
++		const QString &phone,
++		const QString &firstName,
++		const QString &lastName,
++		Callback done) {
++	const auto state = std::make_shared<ContactRequestState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	const auto finishError = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(message));
++	};
++	const auto contactId = base::RandomValue<uint64>();
++	session->api().request(MTPcontacts_ImportContacts(
++		MTP_vector<MTPInputContact>(
++			1,
++			MTP_inputPhoneContact(
++				MTP_flags(0),
++				MTP_long(contactId),
++				MTP_string(phone),
++				MTP_string(firstName),
++				MTP_string(lastName),
++				MTPTextWithEntities())
++	))).done([=](const MTPcontacts_ImportedContacts &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		const auto &data = result.data();
++		strong->data().processUsers(data.vusers());
++		auto importedUser = (UserData*)nullptr;
++		for (const auto &entry : data.vimported().v) {
++			entry.match([&](const MTPDimportedContact &imported) {
++				if (uint64(imported.vclient_id().v) == contactId) {
++					importedUser = strong->data().userLoaded(
++						imported.vuser_id());
++				}
++			});
++		}
++		const auto importedCount = int(data.vimported().v.size());
++		if (!importedUser && !importedCount) {
++			state->done(Error(
++				u"No Telegram user found for phone: "_q + phone));
++			return;
++		}
++		auto response = QJsonObject();
++		response.insert(u"added"_q, true);
++		response.insert(u"mode"_q, u"phone"_q);
++		response.insert(u"phone"_q, phone);
++		response.insert(u"imported_count"_q, importedCount);
++		if (importedUser) {
++			response.insert(
++				u"user_id"_q,
++				QString::number(peerToUser(importedUser->id).bare));
++			response.insert(u"user_name"_q, importedUser->name());
++			if (!importedUser->username().isEmpty()) {
++				response.insert(
++					u"user_username"_q,
++					importedUser->username());
++			}
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		finishError(u"Add contact failed: "_q + failError.type());
++	}).send();
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		finishError(u"Adding contact timed out."_q);
++	});
++}
++
++void RunContactCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	if (name == u"delete_contact"_q) {
++		const auto userValue = args.value(u"user"_q);
++		const auto phoneValue = args.value(u"phone"_q);
++		const auto hasUser = userValue.isString()
++			&& !userValue.toString().trimmed().isEmpty();
++		const auto hasPhone = phoneValue.isString()
++			&& !phoneValue.toString().trimmed().isEmpty();
++		if (hasUser && hasPhone) {
++			done(Error(u"Provide either user or phone, not both."_q));
++			return;
++		} else if (!hasUser && !hasPhone) {
++			done(Error(u"Either user or phone is required."_q));
++			return;
++		}
++		if (hasPhone) {
++			const auto raw = phoneValue.toString().trimmed();
++			auto digits = QString();
++			for (const auto ch : raw) {
++				if (ch.isDigit()) {
++					digits.append(ch);
++				}
++			}
++			if (digits.isEmpty()) {
++				done(Error(u"phone must contain digits."_q));
++				return;
++			}
++			auto found = (UserData*)nullptr;
++			session->data().enumerateUsers([&](not_null<UserData*> user) {
++				if (found || !user->isContact()) {
++					return;
++				}
++				auto contactDigits = QString();
++				for (const auto ch : user->phone()) {
++					if (ch.isDigit()) {
++						contactDigits.append(ch);
++					}
++				}
++				if (!contactDigits.isEmpty()
++					&& (contactDigits == digits
++						|| contactDigits.endsWith(digits))) {
++					found = user;
++				}
++			});
++			if (!found) {
++				done(Error(
++					u"Contact not found with phone: "_q + raw));
++				return;
++			}
++			DeleteResolvedContact(
++				session,
++				not_null<UserData*>(found),
++				std::move(done));
++			return;
++		}
++		const auto state = std::make_shared<ContactRequestState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(u"Resolving contact user timed out."_q));
++		});
++		ResolveUsersList(
++			session,
++			QStringList{ userValue.toString().trimmed() },
++			[=](std::vector<not_null<UserData*>> users,
++				const QString &resolveError) {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				if (!resolveError.isEmpty()) {
++					state->done(Error(resolveError));
++					return;
++				}
++				if (users.empty()) {
++					state->done(Error(
++						u"User not found: "_q
++						+ userValue.toString().trimmed()));
++					return;
++				}
++				const auto strong = state->session.get();
++				if (!strong) {
++					state->done(Error(u"Session was closed."_q));
++					return;
++				}
++				DeleteResolvedContact(
++					strong,
++					users.front(),
++					std::move(state->done));
++			});
++	} else {
++		const auto userValue = args.value(u"user"_q);
++		const auto phoneValue = args.value(u"phone"_q);
++		const auto hasUser = userValue.isString()
++			&& !userValue.toString().trimmed().isEmpty();
++		const auto hasPhone = phoneValue.isString()
++			&& !phoneValue.toString().trimmed().isEmpty();
++		if (!hasUser && !hasPhone) {
++			done(Error(
++				u"Either user or phone (+ first_name) is required."_q));
++			return;
++		}
++		auto sharePhone = false;
++		if (!ParseBool(
++				args,
++				u"share_phone"_q,
++				false,
++				&sharePhone,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		auto firstName = QString();
++		const auto firstValue = args.value(u"first_name"_q);
++		if (!firstValue.isUndefined() && !firstValue.isNull()) {
++			if (!firstValue.isString()) {
++				done(Error(u"first_name must be a string."_q));
++				return;
++			}
++			firstName = firstValue.toString().trimmed();
++		}
++		auto lastName = QString();
++		const auto lastValue = args.value(u"last_name"_q);
++		if (!lastValue.isUndefined() && !lastValue.isNull()) {
++			if (!lastValue.isString()) {
++				done(Error(u"last_name must be a string."_q));
++				return;
++			}
++			lastName = lastValue.toString().trimmed();
++		}
++		if (hasUser) {
++			const auto state = std::make_shared<ContactRequestState>();
++			state->session = base::weak_ptr<Main::Session>(session);
++			state->done = std::move(done);
++			QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++				if (state->finished) {
++					return;
++				}
++				state->finished = true;
++				state->done(Error(
++					u"Resolving contact user timed out."_q));
++			});
++			ResolveUsersList(
++				session,
++				QStringList{ userValue.toString().trimmed() },
++				[=](std::vector<not_null<UserData*>> users,
++					const QString &resolveError) {
++					if (state->finished) {
++						return;
++					}
++					state->finished = true;
++					if (!resolveError.isEmpty()) {
++						state->done(Error(resolveError));
++						return;
++					}
++					if (users.empty()) {
++						state->done(Error(
++							u"User not found: "_q
++							+ userValue.toString().trimmed()));
++						return;
++					}
++					const auto strong = state->session.get();
++					if (!strong) {
++						state->done(Error(
++							u"Session was closed."_q));
++						return;
++					}
++					const auto user = users.front();
++					const auto first = !firstName.isEmpty()
++						? firstName
++						: user->firstName;
++					const auto last = !firstName.isEmpty()
++						? lastName
++						: (lastName.isEmpty()
++							? user->lastName
++							: lastName);
++					if (first.isEmpty()) {
++						state->done(Error(
++							u"first_name is required when the "
++							u"user has no first name."_q));
++						return;
++					}
++					auto phone = hasPhone
++						? phoneValue.toString().trimmed()
++						: user->phone();
++					if (phone.isEmpty()) {
++						phone = strong->data().findContactPhone(user);
++					}
++					if (phone.isEmpty()) {
++						state->done(Error(
++							u"phone is required when the user has "
++							u"no cached phone number."_q));
++						return;
++					}
++					AddContactByUser(
++						strong,
++						user,
++						first,
++						last,
++						phone,
++						sharePhone,
++						std::move(state->done));
++				});
++		} else {
++			const auto phone = phoneValue.toString().trimmed();
++			if (firstName.isEmpty()) {
++				done(Error(
++					u"first_name is required when phone is "
++					u"provided."_q));
++				return;
++			}
++			AddContactByPhone(
++				session,
++				phone,
++				firstName,
++				lastName,
++				std::move(done));
++		}
++	}
++}
++
+ } // namespace
+ 
+ void ExecuteExtendedCommands(
+@@ -7748,6 +8466,17 @@ void ExecuteExtendedCommands(
+ 		ExecutePasskeyRegisterCommand(name, args, std::move(done));
+ 		return;
+ 	}
++	if (name == u"send_video"_q
++		|| name == u"send_animation"_q
++		|| name == u"send_audio"_q
++		|| name == u"send_video_note"_q) {
++		RunExtraLocalSend(name, args, std::move(done));
++		return;
++	}
++	if (name == u"add_contact"_q || name == u"delete_contact"_q) {
++		RunContactCommand(name, args, std::move(done));
++		return;
++	}
+ 	if (name == u"get_chat_settings"_q) {
+ 		auto error = QString();
+ 		const auto session = LookupSession(args, &error);
+@@ -12551,6 +13280,8 @@ void ExecuteExtendedCommands(
+ 			QString fromChatId;
+ 			QString toChatId;
+ 			int messageId = 0;
++			bool scheduled = false;
++			int scheduleDate = 0;
+ 			bool finished = false;
+ 		};
+ 		const auto state = std::make_shared<ForwardState>();
+@@ -12560,6 +13291,19 @@ void ExecuteExtendedCommands(
+ 		state->messageId = messageId;
+ 
+ 		auto action = Api::SendAction(session->data().history(toPeer));
++		auto scheduled = false;
++		auto scheduleDate = 0;
++		if (!ParseSendOptions(
++				args,
++				&action,
++				&scheduled,
++				&scheduleDate,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		state->scheduled = scheduled;
++		state->scheduleDate = scheduleDate;
+ 		auto draft = Data::ResolvedForwardDraft();
+ 		draft.items.push_back(not_null<HistoryItem*>(item));
+ 		draft.options = Data::ForwardOptions::PreserveInfo;
+@@ -12588,6 +13332,12 @@ void ExecuteExtendedCommands(
+ 				}
+ 				result.insert(u"message_ids"_q, forwarded);
+ 				result.insert(u"forwarded"_q, true);
++				if (state->scheduled) {
++					result.insert(u"scheduled"_q, true);
++					result.insert(
++						u"schedule_date"_q,
++						state->scheduleDate);
++				}
+ 				state->done(Ok(result));
+ 			});
+ 		QTimer::singleShot(kForwardTimeoutMs, &Core::App(), [=] {
+@@ -12602,6 +13352,12 @@ void ExecuteExtendedCommands(
+ 			result.insert(u"forwarded"_q, false);
+ 			result.insert(u"queued"_q, true);
+ 			result.insert(u"confirmed"_q, false);
++			if (state->scheduled) {
++				result.insert(u"scheduled"_q, true);
++				result.insert(
++					u"schedule_date"_q,
++					state->scheduleDate);
++			}
+ 			if (localId) {
+ 				result.insert(
+ 					u"local_message_id"_q,
+@@ -18622,6 +19378,11 @@ void ExecuteExtendedCommands(
+ 			done(Error(error));
+ 			return;
+ 		}
++		auto spoiler = false;
++		if (!ParseBool(args, u"spoiler"_q, false, &spoiler, &error)) {
++			done(Error(error));
++			return;
++		}
+ 		auto file = Ui::PreparedFile(path);
+ 		file.caption = TextWithTags{
+ 			.text = caption,
+@@ -18631,6 +19392,7 @@ void ExecuteExtendedCommands(
+ 			? Ui::PreparedFile::Type::Photo
+ 			: Ui::PreparedFile::Type::File;
+ 		file.sendLargePhotos = isPhoto;
++		file.spoiler = spoiler;
+ 		SendLocalFile(
+ 			session,
+ 			peer,
+@@ -18708,7 +19470,32 @@ void ExecuteExtendedCommands(
+ 			done(Error(error));
+ 			return;
+ 		}
++		auto caption = QString();
++		const auto captionValue = args.value(u"caption"_q);
++		if (!captionValue.isUndefined() && !captionValue.isNull()) {
++			if (!captionValue.isString()) {
++				done(Error(u"caption must be a string."_q));
++				return;
++			}
++			caption = captionValue.toString();
++		}
++		if (caption.size() > kMaxMessageText) {
++			done(Error(
++				u"caption is too long (maximum is "_q
++				+ QString::number(kMaxMessageText)
++				+ u" characters)."_q));
++			return;
++		}
++		auto tags = TextWithTags::Tags();
++		if (!ParseMessageTags(args, caption, &tags, &error)) {
++			done(Error(error));
++			return;
++		}
+ 		auto file = Ui::PreparedFile(path);
++		file.caption = TextWithTags{
++			.text = caption,
++			.tags = std::move(tags),
++		};
+ 		file.information = std::move(info);
+ 		file.type = Ui::PreparedFile::Type::Music;
+ 		file.sendAsVoice = true;
+@@ -18839,6 +19626,11 @@ void ExecuteExtendedCommands(
+ 			done(Error(error));
+ 			return;
+ 		}
++		auto spoiler = false;
++		if (!ParseBool(args, u"spoiler"_q, false, &spoiler, &error)) {
++			done(Error(error));
++			return;
++		}
+ 		const auto isOneOf = [](
+ 				const QString &value,
+ 				std::initializer_list<const char*> list) {
+@@ -18878,6 +19670,7 @@ void ExecuteExtendedCommands(
+ 			file.type = type;
+ 			file.sendLargePhotos =
+ 				(type == Ui::PreparedFile::Type::Photo);
++			file.spoiler = spoiler;
+ 			if (i == 0) {
+ 				file.caption = TextWithTags{
+ 					.text = caption,
+@@ -22829,10 +23622,76 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			done(Error(error));
+ 			return;
+ 		}
++		auto venueTitle = QString();
++		auto venueAddress = QString();
++		auto venueProvider = QString();
++		auto venueId = QString();
++		auto venueType = QString();
++		auto venueMode = false;
++		const auto readVenueString = [&](
++				const QString &key,
++				QString *value,
++				bool *present) -> bool {
++			const auto raw = args.value(key);
++			if (raw.isUndefined() || raw.isNull()) {
++				*present = false;
++				return true;
++			}
++			if (!raw.isString()) {
++				done(Error(key + u" must be a string."_q));
++				return false;
++			}
++			*value = raw.toString().trimmed();
++			*present = true;
++			return true;
++		};
++		auto titlePresent = false;
++		auto addressPresent = false;
++		auto providerPresent = false;
++		auto venueIdPresent = false;
++		auto venueTypePresent = false;
++		if (!readVenueString(u"title"_q, &venueTitle, &titlePresent)
++			|| !readVenueString(
++				u"address"_q,
++				&venueAddress,
++				&addressPresent)
++			|| !readVenueString(
++				u"provider"_q,
++				&venueProvider,
++				&providerPresent)
++			|| !readVenueString(
++				u"venue_id"_q,
++				&venueId,
++				&venueIdPresent)
++			|| !readVenueString(
++				u"venue_type"_q,
++				&venueType,
++				&venueTypePresent)) {
++			return;
++		}
++		venueMode = titlePresent
++			|| addressPresent
++			|| providerPresent
++			|| venueIdPresent
++			|| venueTypePresent;
++		if (venueMode) {
++			if (venueTitle.isEmpty() || venueAddress.isEmpty()) {
++				done(Error(
++					u"title and address are required for a venue."_q));
++				return;
++			}
++			if (venueProvider.isEmpty()) {
++				venueProvider = u"telegram"_q;
++			}
++			if (venueType.isEmpty()) {
++				venueType = u"other"_q;
++			}
++		}
+ 		struct LocationState {
+ 			QString chatId;
+ 			bool scheduled = false;
+ 			int scheduleDate = 0;
++			bool venue = false;
+ 			std::shared_ptr<SendRecord> record;
+ 			Callback done;
+ 			bool finished = false;
+@@ -22842,6 +23701,7 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 		state->chatId = QString::number(peer->id.value);
+ 		state->scheduled = scheduled;
+ 		state->scheduleDate = scheduleDate;
++		state->venue = venueMode;
+ 		state->record = SendTracker::Instance().create(
+ 			session,
+ 			peer->id,
+@@ -22862,6 +23722,9 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 				result.insert(u"chat_id"_q, state->chatId);
+ 				result.insert(u"sent"_q, true);
+ 				result.insert(u"kind"_q, u"location"_q);
++				if (state->venue) {
++					result.insert(u"venue"_q, true);
++				}
+ 				if (state->record) {
+ 					result.insert(u"send_id"_q, state->record->id);
+ 					if (state->record->itemId) {
+@@ -22904,6 +23767,23 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			action,
+ 			starsPaid);
+ 		const auto randomId = base::RandomValue<uint64>();
++		const auto media = venueMode
++			? MTPInputMedia(MTP_inputMediaVenue(
++				MTP_inputGeoPoint(
++					MTP_flags(0),
++					MTP_double(latitude),
++					MTP_double(longitude),
++					MTPint()),
++				MTP_string(venueTitle),
++				MTP_string(venueAddress),
++				MTP_string(venueProvider),
++				MTP_string(venueId),
++				MTP_string(venueType)))
++			: MTPInputMedia(MTP_inputMediaGeoPoint(MTP_inputGeoPoint(
++				MTP_flags(0),
++				MTP_double(latitude),
++				MTP_double(longitude),
++				MTPint())));
+ 		session->data().histories().sendPreparedMessage(
+ 			history,
+ 			action.replyTo,
+@@ -22912,11 +23792,7 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 				MTP_flags(sendFlags),
+ 				peer->input(),
+ 				Data::Histories::ReplyToPlaceholder(),
+-				MTP_inputMediaGeoPoint(MTP_inputGeoPoint(
+-					MTP_flags(0),
+-					MTP_double(latitude),
+-					MTP_double(longitude),
+-					MTPint())),
++				media,
+ 				MTP_string(),
+ 				MTP_long(randomId),
+ 				MTPReplyMarkup(),
+@@ -22950,6 +23826,9 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			result.insert(u"queued"_q, true);
+ 			result.insert(u"confirmed"_q, false);
+ 			result.insert(u"kind"_q, u"location"_q);
++			if (state->venue) {
++				result.insert(u"venue"_q, true);
++			}
+ 			if (state->record) {
+ 				result.insert(u"send_id"_q, state->record->id);
+ 				if (state->record->itemId) {
+diff --git a/Telegram/SourceFiles/storage/localimageloader.cpp b/Telegram/SourceFiles/storage/localimageloader.cpp
+index 37d641803f..dbb10071ea 100644
+--- a/Telegram/SourceFiles/storage/localimageloader.cpp
++++ b/Telegram/SourceFiles/storage/localimageloader.cpp
+@@ -966,9 +966,6 @@ void FileLoadTask::process(ProcessArgs &&args) {
+ 			isVideo = true;
+ 			auto coverWidth = video->thumbnail.width();
+ 			auto coverHeight = video->thumbnail.height();
+-			if (video->isGifv && !_album) {
+-				attributes.push_back(MTP_documentAttributeAnimated());
+-			}
+ 			auto flags = MTPDdocumentAttributeVideo::Flags(
+ 				MTPDdocumentAttributeVideo::Flag::f_round_message);
+ 			if (video->supportsStreaming) {
+-- 
+2.54.0.windows.1
+

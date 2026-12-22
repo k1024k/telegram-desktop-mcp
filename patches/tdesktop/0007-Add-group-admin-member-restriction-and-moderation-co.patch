@@ -1,0 +1,1839 @@
+From a6cfc50cb7ad3f5a8c11f74d50437d13542bdd4c Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Mon, 21 Dec 2026 22:12:59 +0800
+Subject: [PATCH 07/30] Add group admin, member restriction and moderation
+ commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 1724 +++++++++++++++++-
+ 1 file changed, 1633 insertions(+), 91 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index a0ed50288a..160781f0d9 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -1497,6 +1497,9 @@ void FinishContext(
+ 	return u"unknown"_q;
+ }
+ 
++[[nodiscard]] QJsonArray RestrictionsToJson(ChatRestrictions flags);
++[[nodiscard]] QJsonArray AdminRightsToJson(ChatAdminRights flags);
++
+ [[nodiscard]] QJsonObject SerializeChannelParticipant(
+ 		Main::Session *session,
+ 		const Api::ChatParticipant &participant) {
+@@ -1515,6 +1518,19 @@ void FinishContext(
+ 		object.insert(u"rank"_q, participant.rank());
+ 	}
+ 	const auto type = participant.type();
++	if (type == Type::Admin || type == Type::Creator) {
++		object.insert(
++			u"admin_rights"_q,
++			AdminRightsToJson(participant.rights().flags));
++	} else if (type == Type::Restricted || type == Type::Banned) {
++		const auto restrictions = participant.restrictions();
++		object.insert(
++			u"restrictions"_q,
++			RestrictionsToJson(restrictions.flags));
++		if (restrictions.until > 0) {
++			object.insert(u"until_date"_q, int(restrictions.until));
++		}
++	}
+ 	const auto since = (type == Type::Admin)
+ 		? participant.promotedSince()
+ 		: (type == Type::Restricted || type == Type::Banned)
+@@ -10408,122 +10424,1620 @@ void UploadPollMediaFile(
+ 	});
+ }
+ 
+-} // namespace
+-
+-void ExecuteExtendedCommands(
++[[nodiscard]] bool ParseAdminRightsArg(
++		const QJsonObject &args,
+ 		const QString &name,
++		ChatAdminRights *out,
++		QString *error) {
++	const auto raw = args.value(name);
++	if (raw.isUndefined() || raw.isNull()) {
++		return true;
++	}
++	if (!raw.isArray()) {
++		*error = name + u" must be an array of admin right names."_q;
++		return false;
++	}
++	auto flags = ChatAdminRights();
++	for (const auto &value : raw.toArray()) {
++		if (!value.isString()) {
++			*error = name
++				+ u" must contain admin right name strings."_q;
++			return false;
++		}
++		const auto text = value.toString().trimmed().toLower();
++		const auto add = [&](const char *key, ChatAdminRight flag) {
++			if (text == QLatin1String(key)) {
++				flags |= flag;
++				return true;
++			}
++			return false;
++		};
++		auto known = false;
++		known = known || add("change_info", ChatAdminRight::ChangeInfo);
++		known = known || add("post_messages", ChatAdminRight::PostMessages);
++		known = known || add("edit_messages", ChatAdminRight::EditMessages);
++		known = known
++			|| add("delete_messages", ChatAdminRight::DeleteMessages);
++		known = known || add("ban_users", ChatAdminRight::BanUsers);
++		known = known || add(
++			"invite_by_link_or_add",
++			ChatAdminRight::InviteByLinkOrAdd);
++		known = known || add("invite_users", ChatAdminRight::InviteByLinkOrAdd);
++		known = known || add("pin_messages", ChatAdminRight::PinMessages);
++		known = known || add("add_admins", ChatAdminRight::AddAdmins);
++		known = known || add("anonymous", ChatAdminRight::Anonymous);
++		known = known || add("manage_call", ChatAdminRight::ManageCall);
++		known = known || add("other", ChatAdminRight::Other);
++		known = known || add("manage_topics", ChatAdminRight::ManageTopics);
++		known = known || add("post_stories", ChatAdminRight::PostStories);
++		known = known || add("edit_stories", ChatAdminRight::EditStories);
++		known = known || add("delete_stories", ChatAdminRight::DeleteStories);
++		known = known || add("manage_direct", ChatAdminRight::ManageDirect);
++		known = known || add("manage_ranks", ChatAdminRight::ManageRanks);
++		known = known || add(
++			"process_join_requests",
++			ChatAdminRight::ProcessJoinRequests);
++		known = known || add(
++			"manage_linked_peers",
++			ChatAdminRight::ManageLinkedPeers);
++		known = known || add(
++			"manage_welcome_messages",
++			ChatAdminRight::ManageWelcomeMessages);
++		if (!known) {
++			*error = u"Unknown admin right name: "_q + text;
++			return false;
++		}
++	}
++	*out = flags;
++	return true;
++}
++
++[[nodiscard]] bool ParseAdminLogEventsFilterArg(
+ 		const QJsonObject &args,
+-		Callback done) {
+-	if (name == u"passkey_register_start"_q
+-		|| name == u"passkey_register_submit"_q
+-		|| name == u"passkey_list"_q
+-		|| name == u"passkey_delete"_q) {
+-		ExecutePasskeyRegisterCommand(name, args, std::move(done));
+-		return;
++		MTPDchannelAdminLogEventsFilter::Flags *out,
++		QString *error) {
++	const auto raw = args.value(u"events_filter"_q);
++	if (raw.isUndefined() || raw.isNull()) {
++		return true;
+ 	}
+-	if (name == u"send_video"_q
+-		|| name == u"send_animation"_q
+-		|| name == u"send_audio"_q
+-		|| name == u"send_video_note"_q) {
+-		RunExtraLocalSend(name, args, std::move(done));
+-		return;
++	if (!raw.isArray()) {
++		*error = u"events_filter must be an array of event type names."_q;
++		return false;
+ 	}
+-	if (name == u"add_contact"_q || name == u"delete_contact"_q) {
+-		RunContactCommand(name, args, std::move(done));
++	using Flag = MTPDchannelAdminLogEventsFilter::Flag;
++	auto flags = MTPDchannelAdminLogEventsFilter::Flags(0);
++	for (const auto &value : raw.toArray()) {
++		if (!value.isString()) {
++			*error = u"events_filter must contain event type strings."_q;
++			return false;
++		}
++		const auto text = value.toString().trimmed().toLower();
++		const auto add = [&](const char *key, Flag flag) {
++			if (text == QLatin1String(key)) {
++				flags |= flag;
++				return true;
++			}
++			return false;
++		};
++		auto known = false;
++		known = known || add("join", Flag::f_join);
++		known = known || add("leave", Flag::f_leave);
++		known = known || add("invite", Flag::f_invite);
++		known = known || add("ban", Flag::f_ban);
++		known = known || add("unban", Flag::f_unban);
++		known = known || add("kick", Flag::f_kick);
++		known = known || add("unkick", Flag::f_unkick);
++		known = known || add("promote", Flag::f_promote);
++		known = known || add("demote", Flag::f_demote);
++		known = known || add("info", Flag::f_info);
++		known = known || add("settings", Flag::f_settings);
++		known = known || add("pinned", Flag::f_pinned);
++		known = known || add("edit", Flag::f_edit);
++		known = known || add("delete", Flag::f_delete);
++		known = known || add("group_call", Flag::f_group_call);
++		known = known || add("invites", Flag::f_invites);
++		known = known || add("send", Flag::f_send);
++		known = known || add("forums", Flag::f_forums);
++		known = known || add("sub_extend", Flag::f_sub_extend);
++		known = known || add("edit_rank", Flag::f_edit_rank);
++		if (!known) {
++			*error = u"Unknown admin log event type: "_q + text;
++			return false;
++		}
++	}
++	*out = flags;
++	return true;
++}
++
++[[nodiscard]] PeerData *FindGroupPeer(
++		Main::Session *session,
++		const QJsonObject &args,
++		QString *error) {
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		*error = u"chat is required and must be a non-empty string."_q;
++		return nullptr;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		*error = u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString();
++		return nullptr;
++	}
++	if (!peer->isChat() && !peer->isChannel()) {
++		*error = u"chat must be a group or channel."_q;
++		return nullptr;
++	}
++	return peer;
++}
++
++struct GroupAdminState {
++	base::weak_ptr<Main::Session> session;
++	Callback done;
++	PeerId peerId = 0;
++	QString chatId;
++	QString title;
++	QString type;
++	UserId userId = UserId(0);
++	QString userText;
++	QString userName;
++	QString userUsername;
++	QString rank;
++	ChatAdminRights rights;
++	ChatRestrictions restrictions;
++	int untilDate = 0;
++	bool forEveryone = false;
++	int attempts = 0;
++	bool finished = false;
++};
++
++[[nodiscard]] QJsonObject GroupAdminBaseResponse(
++		const std::shared_ptr<GroupAdminState> &state) {
++	auto response = QJsonObject();
++	response.insert(u"chat_id"_q, state->chatId);
++	response.insert(u"title"_q, state->title);
++	response.insert(u"type"_q, state->type);
++	response.insert(u"user_id"_q, QString::number(state->userId.bare));
++	response.insert(u"user_name"_q, state->userName);
++	if (!state->userUsername.isEmpty()) {
++		response.insert(u"user_username"_q, state->userUsername);
++	}
++	return response;
++}
++
++void FinishGroupAdminError(
++		const std::shared_ptr<GroupAdminState> &state,
++		const QString &message) {
++	if (state->finished) {
+ 		return;
+ 	}
+-	if (name == u"import_contacts"_q || name == u"delete_contacts"_q) {
+-		RunBatchContactCommands(name, args, std::move(done));
++	state->finished = true;
++	state->done(Error(message));
++}
++
++void FinishGroupAdminOk(
++		const std::shared_ptr<GroupAdminState> &state,
++		QJsonObject response) {
++	if (state->finished) {
+ 		return;
+ 	}
+-	if (name == u"send_story"_q) {
+-		RunStoryCommand(name, args, std::move(done));
++	state->finished = true;
++	state->done(Ok(response));
++}
++
++void ResolveGroupUser(
++		Main::Session *session,
++		PeerId peerId,
++		const QString &userInput,
++		Fn<void(
++			Main::Session *,
++			PeerData *,
++			UserData *,
++			const QString &)> done) {
++	const auto weak = base::weak_ptr<Main::Session>(session);
++	ResolveUsersList(
++		session,
++		QStringList{ userInput },
++		[=](std::vector<not_null<UserData*>> resolved,
++			const QString &resolveError) mutable {
++			const auto strong = weak.get();
++			if (!strong) {
++				done(
++					nullptr,
++					nullptr,
++					nullptr,
++					u"Session was closed."_q);
++				return;
++			}
++			if (!resolveError.isEmpty()) {
++				done(strong, nullptr, nullptr, resolveError);
++				return;
++			}
++			if (resolved.empty()) {
++				done(
++					strong,
++					nullptr,
++					nullptr,
++					u"User not found: "_q + userInput);
++				return;
++			}
++			const auto peerNow = strong->data().peer(peerId).get();
++			if (!peerNow
++				|| (!peerNow->isChat() && !peerNow->isChannel())) {
++				done(
++					strong,
++					nullptr,
++					nullptr,
++					u"Chat is not a group or channel anymore."_q);
++				return;
++			}
++			done(strong, peerNow, resolved.front().get(), QString());
++		});
++}
++
++void ContinueClearBasicHistory(
++		const std::shared_ptr<GroupAdminState> &state) {
++	if (state->finished) {
+ 		return;
+ 	}
+-	if (name == u"list_my_stories"_q
+-		|| name == u"delete_story"_q
+-		|| name == u"edit_story"_q) {
+-		RunStoryManageCommand(name, args, std::move(done));
++	const auto strong = state->session.get();
++	if (!strong) {
++		FinishGroupAdminError(state, u"Session was closed."_q);
+ 		return;
+ 	}
+-	if (name == u"switch_account"_q) {
+-		RunSwitchAccountCommand(args, std::move(done));
++	if (++state->attempts > 50) {
++		FinishGroupAdminError(
++			state,
++			u"Clear history did not finish."_q);
+ 		return;
+ 	}
+-	if (name == u"edit_message_media"_q) {
+-		RunEditMediaCommand(name, args, std::move(done));
++	const auto peerNow = strong->data().peer(state->peerId).get();
++	if (!peerNow) {
++		FinishGroupAdminError(state, u"Chat not found anymore."_q);
+ 		return;
+ 	}
+-	if (name == u"get_chat_settings"_q) {
+-		auto error = QString();
+-		const auto session = LookupSession(args, &error);
+-		if (!session) {
+-			done(Error(error));
++	using Flag = MTPmessages_DeleteHistory::Flag;
++	const auto flags = Flag::f_just_clear
++		| (state->forEveryone ? Flag::f_revoke : Flag(0));
++	strong->api().request(MTPmessages_DeleteHistory(
++		MTP_flags(flags),
++		peerNow->input(),
++		MTP_int(0),
++		MTPint(),
++		MTPint()
++	)).done([=](const MTPmessages_AffectedHistory &result) {
++		if (state->finished) {
+ 			return;
+ 		}
+-		const auto chatValue = args.value(u"chat"_q);
+-		if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
+-			done(Error(u"chat is required and must be a non-empty string."_q));
++		const auto strongNow = state->session.get();
++		if (!strongNow) {
++			FinishGroupAdminError(state, u"Session was closed."_q);
+ 			return;
+ 		}
+-		auto fetch = false;
+-		if (!ParseBool(args, u"fetch"_q, false, &fetch, &error)) {
+-			done(Error(error));
++		const auto peerFinal = strongNow->data().peer(state->peerId).get();
++		if (!peerFinal) {
++			FinishGroupAdminError(state, u"Chat not found anymore."_q);
+ 			return;
+ 		}
+-		const auto peer = FindPeer(session, chatValue.toString());
+-		if (!peer) {
+-			done(Error(
+-				u"Chat not found in the loaded chat list: "_q
+-				+ chatValue.toString()));
++		const auto offset = strongNow->api().applyAffectedHistory(
++			peerFinal,
++			result);
++		if (offset > 0) {
++			ContinueClearBasicHistory(state);
+ 			return;
+ 		}
+-		if (!peer->isChat() && !peer->isChannel()) {
++		strongNow->data().history(peerFinal)->clear(
++			History::ClearType::ClearHistory);
++		auto response = QJsonObject();
++		response.insert(u"cleared"_q, true);
++		response.insert(u"chat_id"_q, state->chatId);
++		response.insert(u"title"_q, state->title);
++		response.insert(u"type"_q, state->type);
++		response.insert(u"for_everyone"_q, state->forEveryone);
++		FinishGroupAdminOk(state, response);
++	}).fail([=](const MTP::Error &failError) {
++		FinishGroupAdminError(
++			state,
++			u"Clear history failed: "_q + failError.type());
++	}).send();
++}
++
++void RunGroupAdminCommand(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto peer = FindGroupPeer(session, args, &error);
++	if (!peer) {
++		done(Error(error));
++		return;
++	}
++	const auto peerId = peer->id;
++	const auto chatId = QString::number(peer->id.value);
++	const auto title = peer->name();
++	const auto type = PeerType(peer);
++	const auto channel = peer->asChannel();
++	const auto chat = peer->asChat();
++
++	auto userInput = QString();
++	const auto needsUser = (name != u"set_chat_username"_q)
++		&& (name != u"clear_chat_history"_q)
++		&& (name != u"delete_chat"_q)
++		&& (name != u"migrate_chat_to_supergroup"_q);
++	if (needsUser) {
++		const auto userValue = args.value(u"user"_q);
++		if (!userValue.isString()
++			|| userValue.toString().trimmed().isEmpty()) {
+ 			done(Error(
+-				u"get_chat_settings is only available for groups and "
+-				u"channels."_q));
++				u"user is required and must be a user id or @username."_q));
+ 			return;
+ 		}
+-		const auto build = [=]() -> QJsonObject {
+-			auto result = QJsonObject();
+-			result.insert(u"chat_id"_q, QString::number(peer->id.value));
+-			result.insert(u"type"_q, PeerType(peer));
+-			result.insert(u"title"_q, peer->name());
+-			result.insert(u"username"_q, peer->username());
+-			if (const auto photoId = peer->userpicPhotoId()) {
+-				result.insert(u"photo_id"_q, QString::number(photoId));
++		userInput = userValue.toString().trimmed();
++	}
++
++	if (name == u"promote_chat_member"_q) {
++		auto rights = ChatAdminRights();
++		const auto rightsValue = args.value(u"rights"_q);
++		const auto hasRights = !rightsValue.isUndefined()
++			&& !rightsValue.isNull();
++		if (hasRights) {
++			if (!rightsValue.isArray()
++				|| rightsValue.toArray().isEmpty()) {
++				done(Error(
++					u"rights must contain at least one admin right "
++					u"name."_q));
++				return;
+ 			}
+-			result.insert(u"is_forum"_q, peer->isForum());
+-			result.insert(u"is_broadcast"_q, peer->isBroadcast());
+-			result.insert(u"is_megagroup"_q, peer->isMegagroup());
+-			result.insert(
+-				u"allows_forwarding"_q,
+-				peer->allowsForwarding());
+-			result.insert(u"ttl_period"_q, int(peer->messagesTTL()));
+-			if (const auto chat = peer->asChat()) {
+-				result.insert(u"is_public"_q, false);
+-				result.insert(u"am_in"_q, chat->amIn());
+-				result.insert(u"am_creator"_q, chat->amCreator());
+-				result.insert(
+-					u"has_admin_rights"_q,
+-					chat->hasAdminRights());
+-				result.insert(u"slowmode_seconds"_q, 0);
+-				result.insert(
+-					u"has_welcome_messages"_q,
+-					chat->hasWelcomeMessages());
+-				result.insert(u"members_count"_q, chat->count);
+-				result.insert(u"invite_link"_q, chat->inviteLink());
+-				result.insert(
+-					u"default_restrictions"_q,
+-					RestrictionsToJson(chat->defaultRestrictions()));
+-				result.insert(
+-					u"admin_rights"_q,
+-					AdminRightsToJson(chat->adminRights()));
+-				result.insert(
+-					u"can_add_members"_q,
+-					chat->canAddMembers());
+-				result.insert(
+-					u"anyone_can_add_members"_q,
++			if (!ParseAdminRightsArg(args, u"rights"_q, &rights, &error)) {
++				done(Error(error));
++				return;
++			}
++		} else {
++			rights = ChatAdminRights(ChatAdminRight::ChangeInfo)
++				| ChatAdminRight::DeleteMessages
++				| ChatAdminRight::BanUsers
++				| ChatAdminRight::InviteByLinkOrAdd
++				| ChatAdminRight::PinMessages
++				| ChatAdminRight::ManageCall
++				| ChatAdminRight::Other;
++		}
++		auto rank = QString();
++		auto hasRank = false;
++		const auto rankValue = args.value(u"rank"_q);
++		if (!rankValue.isUndefined() && !rankValue.isNull()) {
++			if (!rankValue.isString()) {
++				done(Error(u"rank must be a string."_q));
++				return;
++			}
++			rank = rankValue.toString().trimmed();
++			if (rank.size() > 16) {
++				done(Error(u"rank must be at most 16 characters."_q));
++				return;
++			}
++			hasRank = true;
++		}
++		if (chat && (hasRights || hasRank)) {
++			done(Error(
++				u"rights and rank are only supported for supergroups "
++				u"and channels."_q));
++			return;
++		}
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		state->rights = rights;
++		state->rank = rank;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Promoting member timed out."_q);
++		});
++		ResolveGroupUser(
++			session,
++			peerId,
++			userInput,
++			[=](Main::Session *strong,
++				PeerData *peerNow,
++				UserData *user,
++				const QString &resolveError) mutable {
++				if (state->finished) {
++					return;
++				}
++				if (!resolveError.isEmpty() || !user || !peerNow) {
++					FinishGroupAdminError(
++						state,
++						resolveError.isEmpty()
++							? u"User not found."_q
++							: resolveError);
++					return;
++				}
++				state->userId = peerToUser(user->id);
++				state->userName = user->name();
++				state->userUsername = user->username();
++				if (const auto chatNow = peerNow->asChat()) {
++					strong->api().request(MTPmessages_EditChatAdmin(
++						chatNow->inputChat(),
++						user->inputUser(),
++						MTP_bool(true)
++					)).done([=](const MTPBool &) {
++						if (state->finished) {
++							return;
++						}
++						const auto strongNow = state->session.get();
++						if (!strongNow) {
++							FinishGroupAdminError(
++								state,
++								u"Session was closed."_q);
++							return;
++						}
++						if (const auto userNow =
++								strongNow->data().userLoaded(
++									state->userId)) {
++							if (const auto chatFinal =
++									strongNow->data()
++										.peer(state->peerId)
++										.get()) {
++								if (const auto chatData =
++										chatFinal->asChat()) {
++									chatData->applyEditAdmin(
++										not_null<UserData*>(userNow),
++										true);
++								}
++							}
++						}
++						auto response = GroupAdminBaseResponse(state);
++						response.insert(u"promoted"_q, true);
++						response.insert(u"admin"_q, true);
++						FinishGroupAdminOk(state, response);
++					}).fail([=](const MTP::Error &failError) {
++						FinishGroupAdminError(
++							state,
++							u"Promote member failed: "_q
++							+ failError.type());
++					}).send();
++				} else if (const auto channelNow = peerNow->asChannel()) {
++					using Flag = MTPchannels_EditAdmin::Flag;
++					const auto flags = Flag(0)
++						| (hasRank ? Flag::f_rank : Flag(0));
++					strong->api().request(MTPchannels_EditAdmin(
++						MTP_flags(flags),
++						channelNow->inputChannel(),
++						user->inputUser(),
++						AdminRightsToMTP(ChatAdminRightsInfo(rights)),
++						hasRank ? MTP_string(rank) : MTPstring()
++					)).done([=](const MTPUpdates &result) {
++						if (state->finished) {
++							return;
++						}
++						const auto strongNow = state->session.get();
++						if (!strongNow) {
++							FinishGroupAdminError(
++								state,
++								u"Session was closed."_q);
++							return;
++						}
++						ApplyUpdatesDeferred(strongNow, result);
++						auto response = GroupAdminBaseResponse(state);
++						response.insert(u"promoted"_q, true);
++						response.insert(u"admin"_q, true);
++						response.insert(
++							u"admin_rights"_q,
++							AdminRightsToJson(state->rights));
++						if (!state->rank.isEmpty()) {
++							response.insert(u"rank"_q, state->rank);
++						}
++						FinishGroupAdminOk(state, response);
++					}).fail([=](const MTP::Error &failError) {
++						FinishGroupAdminError(
++							state,
++							u"Promote member failed: "_q
++							+ failError.type());
++					}).send();
++				} else {
++					FinishGroupAdminError(
++						state,
++						u"Chat is not a group or channel anymore."_q);
++				}
++			});
++		return;
++	}
++	if (name == u"demote_chat_member"_q) {
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Demoting member timed out."_q);
++		});
++		ResolveGroupUser(
++			session,
++			peerId,
++			userInput,
++			[=](Main::Session *strong,
++				PeerData *peerNow,
++				UserData *user,
++				const QString &resolveError) mutable {
++				if (state->finished) {
++					return;
++				}
++				if (!resolveError.isEmpty() || !user || !peerNow) {
++					FinishGroupAdminError(
++						state,
++						resolveError.isEmpty()
++							? u"User not found."_q
++							: resolveError);
++					return;
++				}
++				state->userId = peerToUser(user->id);
++				state->userName = user->name();
++				state->userUsername = user->username();
++				if (const auto chatNow = peerNow->asChat()) {
++					strong->api().request(MTPmessages_EditChatAdmin(
++						chatNow->inputChat(),
++						user->inputUser(),
++						MTP_bool(false)
++					)).done([=](const MTPBool &) {
++						if (state->finished) {
++							return;
++						}
++						const auto strongNow = state->session.get();
++						if (!strongNow) {
++							FinishGroupAdminError(
++								state,
++								u"Session was closed."_q);
++							return;
++						}
++						if (const auto userNow =
++								strongNow->data().userLoaded(
++									state->userId)) {
++							if (const auto chatFinal =
++									strongNow->data()
++										.peer(state->peerId)
++										.get()) {
++								if (const auto chatData =
++										chatFinal->asChat()) {
++									chatData->applyEditAdmin(
++										not_null<UserData*>(userNow),
++										false);
++								}
++							}
++						}
++						auto response = GroupAdminBaseResponse(state);
++						response.insert(u"demoted"_q, true);
++						response.insert(u"admin"_q, false);
++						FinishGroupAdminOk(state, response);
++					}).fail([=](const MTP::Error &failError) {
++						FinishGroupAdminError(
++							state,
++							u"Demote member failed: "_q
++							+ failError.type());
++					}).send();
++				} else if (const auto channelNow = peerNow->asChannel()) {
++					using Flag = MTPchannels_EditAdmin::Flag;
++					strong->api().request(MTPchannels_EditAdmin(
++						MTP_flags(Flag::f_rank),
++						channelNow->inputChannel(),
++						user->inputUser(),
++						MTP_chatAdminRights(MTP_flags(0)),
++						MTP_string(QString())
++					)).done([=](const MTPUpdates &result) {
++						if (state->finished) {
++							return;
++						}
++						const auto strongNow = state->session.get();
++						if (!strongNow) {
++							FinishGroupAdminError(
++								state,
++								u"Session was closed."_q);
++							return;
++						}
++						ApplyUpdatesDeferred(strongNow, result);
++						auto response = GroupAdminBaseResponse(state);
++						response.insert(u"demoted"_q, true);
++						response.insert(u"admin"_q, false);
++						FinishGroupAdminOk(state, response);
++					}).fail([=](const MTP::Error &failError) {
++						FinishGroupAdminError(
++							state,
++							u"Demote member failed: "_q
++							+ failError.type());
++					}).send();
++				} else {
++					FinishGroupAdminError(
++						state,
++						u"Chat is not a group or channel anymore."_q);
++				}
++			});
++		return;
++	}
++	if (name == u"set_chat_member_rank"_q) {
++		if (!channel) {
++			done(Error(
++				u"set_chat_member_rank is only supported for "
++				u"supergroups and channels."_q));
++			return;
++		}
++		const auto rankValue = args.value(u"rank"_q);
++		if (!rankValue.isString()) {
++			done(Error(u"rank is required and must be a string."_q));
++			return;
++		}
++		const auto rank = rankValue.toString().trimmed();
++		if (rank.size() > 16) {
++			done(Error(u"rank must be at most 16 characters."_q));
++			return;
++		}
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		state->rank = rank;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Setting rank timed out."_q);
++		});
++		ResolveGroupUser(
++			session,
++			peerId,
++			userInput,
++			[=](Main::Session *strong,
++				PeerData *peerNow,
++				UserData *user,
++				const QString &resolveError) mutable {
++				if (state->finished) {
++					return;
++				}
++				if (!resolveError.isEmpty() || !user || !peerNow) {
++					FinishGroupAdminError(
++						state,
++						resolveError.isEmpty()
++							? u"User not found."_q
++							: resolveError);
++					return;
++				}
++				state->userId = peerToUser(user->id);
++				state->userName = user->name();
++				state->userUsername = user->username();
++				const auto channelNow = peerNow->asChannel();
++				if (!channelNow) {
++					FinishGroupAdminError(
++						state,
++						u"Chat is not a supergroup or channel anymore."_q);
++					return;
++				}
++				strong->api().request(MTPchannels_GetParticipant(
++					channelNow->inputChannel(),
++					user->input()
++				)).done([=](const MTPchannels_ChannelParticipant &result) {
++					if (state->finished) {
++						return;
++					}
++					const auto strongNow = state->session.get();
++					if (!strongNow) {
++						FinishGroupAdminError(
++							state,
++							u"Session was closed."_q);
++						return;
++					}
++					const auto channelFinal = strongNow->data()
++						.peer(state->peerId)
++						.get();
++					const auto channelData = channelFinal
++						? channelFinal->asChannel()
++						: nullptr;
++					if (!channelData) {
++						FinishGroupAdminError(
++							state,
++							u"Chat is not a supergroup or channel "
++							u"anymore."_q);
++						return;
++					}
++					const auto userNow = strongNow->data().userLoaded(
++						state->userId);
++					if (!userNow) {
++						FinishGroupAdminError(
++							state,
++							u"User not found."_q);
++						return;
++					}
++					result.match([&](const MTPDchannels_channelParticipant &data) {
++						strongNow->data().processUsers(data.vusers());
++						strongNow->data().processChats(data.vchats());
++						const auto participant = Api::ChatParticipant(
++							data.vparticipant(),
++							not_null<PeerData*>(channelData));
++						if (participant.type()
++							== Api::ChatParticipant::Type::Creator) {
++							FinishGroupAdminError(
++								state,
++								u"Cannot change the rank of the chat "
++								u"creator."_q);
++							return;
++						}
++						if (participant.type()
++							!= Api::ChatParticipant::Type::Admin) {
++							FinishGroupAdminError(
++								state,
++								u"User is not an admin of this chat."_q);
++							return;
++						}
++						const auto currentRights =
++							participant.rights().flags;
++						using Flag = MTPchannels_EditAdmin::Flag;
++						strongNow->api().request(MTPchannels_EditAdmin(
++							MTP_flags(Flag::f_rank),
++							channelData->inputChannel(),
++							userNow->inputUser(),
++							AdminRightsToMTP(
++								ChatAdminRightsInfo(currentRights)),
++							MTP_string(state->rank)
++						)).done([=](const MTPUpdates &updates) {
++							if (state->finished) {
++								return;
++							}
++							const auto strongFinal = state->session.get();
++							if (!strongFinal) {
++								FinishGroupAdminError(
++									state,
++									u"Session was closed."_q);
++								return;
++							}
++							ApplyUpdatesDeferred(strongFinal, updates);
++							auto response = GroupAdminBaseResponse(state);
++							response.insert(u"updated"_q, true);
++							response.insert(u"rank"_q, state->rank);
++							FinishGroupAdminOk(state, response);
++						}).fail([=](const MTP::Error &failError) {
++							FinishGroupAdminError(
++								state,
++								u"Set rank failed: "_q
++								+ failError.type());
++						}).send();
++					});
++				}).fail([=](const MTP::Error &failError) {
++					FinishGroupAdminError(
++						state,
++						u"Failed to load chat member: "_q
++						+ failError.type());
++				}).send();
++			});
++		return;
++	}
++	if (name == u"restrict_chat_member"_q) {
++		if (!channel) {
++			done(Error(
++				u"restrict_chat_member is only supported for "
++				u"supergroups and channels."_q));
++			return;
++		}
++		const auto restrictionsValue = args.value(u"restrictions"_q);
++		if (!restrictionsValue.isArray()
++			|| restrictionsValue.toArray().isEmpty()) {
++			done(Error(
++				u"restrictions is required and must contain at least "
++				u"one restriction name."_q));
++			return;
++		}
++		auto restrictions = ChatRestrictions();
++		if (!ParseRestrictionsArg(
++				args,
++				u"restrictions"_q,
++				&restrictions,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		auto untilDate = 0;
++		if (!ParseInt(
++				args,
++				u"until_date"_q,
++				0,
++				0,
++				0x7FFFFFFF,
++				&untilDate,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		if (untilDate > 0
++			&& untilDate <= int(base::unixtime::now())) {
++			done(Error(
++				u"until_date must be 0 (forever) or a future Unix "
++				u"timestamp."_q));
++			return;
++		}
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		state->restrictions = restrictions;
++		state->untilDate = untilDate;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Restricting member timed out."_q);
++		});
++		ResolveGroupUser(
++			session,
++			peerId,
++			userInput,
++			[=](Main::Session *strong,
++				PeerData *peerNow,
++				UserData *user,
++				const QString &resolveError) mutable {
++				if (state->finished) {
++					return;
++				}
++				if (!resolveError.isEmpty() || !user || !peerNow) {
++					FinishGroupAdminError(
++						state,
++						resolveError.isEmpty()
++							? u"User not found."_q
++							: resolveError);
++					return;
++				}
++				state->userId = peerToUser(user->id);
++				state->userName = user->name();
++				state->userUsername = user->username();
++				const auto channelNow = peerNow->asChannel();
++				if (!channelNow) {
++					FinishGroupAdminError(
++						state,
++						u"Chat is not a supergroup or channel anymore."_q);
++					return;
++				}
++				strong->api().request(MTPchannels_EditBanned(
++					channelNow->inputChannel(),
++					user->input(),
++					RestrictionsToMTP(ChatRestrictionsInfo(
++						restrictions,
++						TimeId(untilDate)))
++				)).done([=](const MTPUpdates &result) {
++					if (state->finished) {
++						return;
++					}
++					const auto strongNow = state->session.get();
++					if (!strongNow) {
++						FinishGroupAdminError(
++							state,
++							u"Session was closed."_q);
++						return;
++					}
++					ApplyUpdatesDeferred(strongNow, result);
++					auto response = GroupAdminBaseResponse(state);
++					response.insert(u"restricted"_q, true);
++					response.insert(
++						u"restrictions"_q,
++						RestrictionsToJson(state->restrictions));
++					response.insert(
++						u"until_date"_q,
++						state->untilDate);
++					FinishGroupAdminOk(state, response);
++				}).fail([=](const MTP::Error &failError) {
++					FinishGroupAdminError(
++						state,
++						u"Restrict member failed: "_q
++						+ failError.type());
++				}).send();
++			});
++		return;
++	}
++	if (name == u"unban_chat_member"_q) {
++		if (!channel) {
++			done(Error(
++				u"unban_chat_member is only supported for "
++				u"supergroups and channels."_q));
++			return;
++		}
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Unbanning member timed out."_q);
++		});
++		ResolveGroupUser(
++			session,
++			peerId,
++			userInput,
++			[=](Main::Session *strong,
++				PeerData *peerNow,
++				UserData *user,
++				const QString &resolveError) mutable {
++				if (state->finished) {
++					return;
++				}
++				if (!resolveError.isEmpty() || !user || !peerNow) {
++					FinishGroupAdminError(
++						state,
++						resolveError.isEmpty()
++							? u"User not found."_q
++							: resolveError);
++					return;
++				}
++				state->userId = peerToUser(user->id);
++				state->userName = user->name();
++				state->userUsername = user->username();
++				const auto channelNow = peerNow->asChannel();
++				if (!channelNow) {
++					FinishGroupAdminError(
++						state,
++						u"Chat is not a supergroup or channel anymore."_q);
++					return;
++				}
++				strong->api().request(MTPchannels_EditBanned(
++					channelNow->inputChannel(),
++					user->input(),
++					MTP_chatBannedRights(MTP_flags(0), MTP_int(0))
++				)).done([=](const MTPUpdates &result) {
++					if (state->finished) {
++						return;
++					}
++					const auto strongNow = state->session.get();
++					if (!strongNow) {
++						FinishGroupAdminError(
++							state,
++							u"Session was closed."_q);
++						return;
++					}
++					ApplyUpdatesDeferred(strongNow, result);
++					auto response = GroupAdminBaseResponse(state);
++					response.insert(u"unbanned"_q, true);
++					FinishGroupAdminOk(state, response);
++				}).fail([=](const MTP::Error &failError) {
++					FinishGroupAdminError(
++						state,
++						u"Unban member failed: "_q
++						+ failError.type());
++				}).send();
++			});
++		return;
++	}
++	if (name == u"get_chat_member"_q) {
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Loading chat member timed out."_q);
++		});
++		ResolveGroupUser(
++			session,
++			peerId,
++			userInput,
++			[=](Main::Session *strong,
++				PeerData *peerNow,
++				UserData *user,
++				const QString &resolveError) mutable {
++				if (state->finished) {
++					return;
++				}
++				if (!resolveError.isEmpty() || !user || !peerNow) {
++					FinishGroupAdminError(
++						state,
++						resolveError.isEmpty()
++							? u"User not found."_q
++							: resolveError);
++					return;
++				}
++				state->userId = peerToUser(user->id);
++				state->userName = user->name();
++				state->userUsername = user->username();
++				if (const auto channelNow = peerNow->asChannel()) {
++					strong->api().request(MTPchannels_GetParticipant(
++						channelNow->inputChannel(),
++						user->input()
++					)).done([=](const MTPchannels_ChannelParticipant &result) {
++						if (state->finished) {
++							return;
++						}
++						const auto strongNow = state->session.get();
++						if (!strongNow) {
++							FinishGroupAdminError(
++								state,
++								u"Session was closed."_q);
++							return;
++						}
++						const auto channelFinal = strongNow->data()
++							.peer(state->peerId)
++							.get();
++						const auto channelData = channelFinal
++							? channelFinal->asChannel()
++							: nullptr;
++						if (!channelData) {
++							FinishGroupAdminError(
++								state,
++								u"Chat is not a supergroup or channel "
++								u"anymore."_q);
++							return;
++						}
++						auto found = false;
++						auto member = QJsonObject();
++						result.match([&](const MTPDchannels_channelParticipant &data) {
++							strongNow->data().processUsers(data.vusers());
++							strongNow->data().processChats(data.vchats());
++							const auto participant = Api::ChatParticipant(
++								data.vparticipant(),
++								not_null<PeerData*>(channelData));
++							if (participant.type()
++								== Api::ChatParticipant::Type::Left) {
++								member.insert(
++									u"user_id"_q,
++									QString::number(
++										state->userId.bare));
++								member.insert(u"type"_q, u"left"_q);
++							} else {
++								found = true;
++								member = SerializeChannelParticipant(
++									strongNow,
++									participant);
++							}
++						});
++						auto response = QJsonObject();
++						response.insert(u"chat_id"_q, state->chatId);
++						response.insert(u"title"_q, state->title);
++						response.insert(u"type"_q, state->type);
++						response.insert(u"found"_q, found);
++						response.insert(u"member"_q, member);
++						FinishGroupAdminOk(state, response);
++					}).fail([=](const MTP::Error &failError) {
++						if (failError.type() == u"USER_NOT_PARTICIPANT"_q) {
++							auto member = QJsonObject();
++							member.insert(
++								u"user_id"_q,
++								QString::number(state->userId.bare));
++							member.insert(u"type"_q, u"left"_q);
++							auto response = QJsonObject();
++							response.insert(u"chat_id"_q, state->chatId);
++							response.insert(u"title"_q, state->title);
++							response.insert(u"type"_q, state->type);
++							response.insert(u"found"_q, false);
++							response.insert(u"member"_q, member);
++							FinishGroupAdminOk(state, response);
++							return;
++						}
++						FinishGroupAdminError(
++							state,
++							u"Failed to load chat member: "_q
++							+ failError.type());
++					}).send();
++				} else if (const auto chatNow = peerNow->asChat()) {
++					strong->api().request(
++						MTPmessages_GetFullChat(chatNow->inputChat())
++					).done([=](const MTPmessages_ChatFull &result) {
++						if (state->finished) {
++							return;
++						}
++						const auto strongNow = state->session.get();
++						if (!strongNow) {
++							FinishGroupAdminError(
++								state,
++								u"Session was closed."_q);
++							return;
++						}
++						const auto &full = result.data();
++						strongNow->data().processUsers(full.vusers());
++						strongNow->data().processChats(full.vchats());
++						auto found = false;
++						auto member = QJsonObject();
++						full.vfull_chat().match(
++							[&](const MTPDchatFull &chatFull) {
++								chatFull.vparticipants().match(
++									[&](const MTPDchatParticipants &data) {
++										for (const auto &raw
++											: data.vparticipants().v) {
++											auto userId = UserId(0);
++											auto by = UserId(0);
++											auto date = TimeId(0);
++											auto rank = QString();
++											auto memberType = QString();
++											raw.match(
++												[&](const MTPDchatParticipant &p) {
++													userId = UserId(p.vuser_id().v);
++													by = UserId(p.vinviter_id().v);
++													date = p.vdate().v;
++													rank = qs(p.vrank().value_or_empty());
++													memberType = u"member"_q;
++												},
++												[&](const MTPDchatParticipantCreator &p) {
++													userId = UserId(p.vuser_id().v);
++													rank = qs(p.vrank().value_or_empty());
++													memberType = u"creator"_q;
++												},
++												[&](const MTPDchatParticipantAdmin &p) {
++													userId = UserId(p.vuser_id().v);
++													by = UserId(p.vinviter_id().v);
++													date = p.vdate().v;
++													rank = qs(p.vrank().value_or_empty());
++													memberType = u"admin"_q;
++												});
++											if (userId == state->userId) {
++												found = true;
++												member = SerializeBasicParticipant(
++													strongNow,
++													userId,
++													memberType,
++													by,
++													date,
++													rank);
++												member.insert(
++													u"admin"_q,
++													memberType == u"admin"_q
++														|| memberType == u"creator"_q);
++												break;
++											}
++										}
++									},
++									[](const MTPDchatParticipantsForbidden &) {
++									});
++							},
++							[](const auto &) {
++							});
++						if (!found) {
++							member.insert(
++								u"user_id"_q,
++								QString::number(state->userId.bare));
++							member.insert(u"type"_q, u"left"_q);
++						}
++						auto response = QJsonObject();
++						response.insert(u"chat_id"_q, state->chatId);
++						response.insert(u"title"_q, state->title);
++						response.insert(u"type"_q, state->type);
++						response.insert(u"found"_q, found);
++						response.insert(u"member"_q, member);
++						FinishGroupAdminOk(state, response);
++					}).fail([=](const MTP::Error &failError) {
++						FinishGroupAdminError(
++							state,
++							u"Failed to load chat member: "_q
++							+ failError.type());
++					}).send();
++				} else {
++					FinishGroupAdminError(
++						state,
++						u"Chat is not a group or channel anymore."_q);
++				}
++			});
++		return;
++	}
++	if (name == u"set_chat_username"_q) {
++		if (!channel) {
++			done(Error(
++				u"set_chat_username is only supported for supergroups "
++				u"and channels."_q));
++			return;
++		}
++		const auto usernameValue = args.value(u"username"_q);
++		if (!usernameValue.isString()) {
++			done(Error(u"username is required and must be a string."_q));
++			return;
++		}
++		auto username = usernameValue.toString().trimmed();
++		if (username.startsWith('@')) {
++			username = username.mid(1);
++		}
++		if (!username.isEmpty()) {
++			if (username.size() < 4 || username.size() > 32) {
++				done(Error(
++					u"username must be 4-32 characters (or empty to "
++					u"remove it)."_q));
++				return;
++			}
++			for (const auto &ch : username) {
++				const auto code = ch.unicode();
++				const auto valid = (code >= 'a' && code <= 'z')
++					|| (code >= 'A' && code <= 'Z')
++					|| (code >= '0' && code <= '9')
++					|| (code == '_');
++				if (!valid) {
++					done(Error(
++						u"username may contain only letters, digits "
++						u"and underscores."_q));
++					return;
++				}
++			}
++		}
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		state->userName = channel->username();
++		state->rank = username;
++		const auto finishSuccess = [=](const QString &effectiveUsername) {
++			if (state->finished) {
++				return;
++			}
++			const auto strongNow = state->session.get();
++			if (!strongNow) {
++				FinishGroupAdminError(state, u"Session was closed."_q);
++				return;
++			}
++			if (const auto peerFinal =
++					strongNow->data().peer(state->peerId).get()) {
++				if (const auto channelFinal = peerFinal->asChannel()) {
++					channelFinal->setName(
++						channelFinal->name(),
++						effectiveUsername);
++				}
++			}
++			auto response = QJsonObject();
++			response.insert(u"updated"_q, true);
++			response.insert(u"chat_id"_q, state->chatId);
++			response.insert(u"title"_q, state->title);
++			response.insert(u"type"_q, state->type);
++			response.insert(u"username"_q, effectiveUsername);
++			response.insert(u"is_public"_q, !effectiveUsername.isEmpty());
++			FinishGroupAdminOk(state, response);
++		};
++		session->api().request(MTPchannels_UpdateUsername(
++			channel->inputChannel(),
++			MTP_string(username)
++		)).done([=](const MTPBool &result) {
++			if (state->finished) {
++				return;
++			}
++			if (!mtpIsTrue(result)) {
++				FinishGroupAdminError(
++					state,
++					u"Set username failed."_q);
++				return;
++			}
++			finishSuccess(username);
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			if (failError.type() == u"USERNAME_NOT_MODIFIED"_q) {
++				finishSuccess(username);
++				return;
++			}
++			FinishGroupAdminError(
++				state,
++				u"Set username failed: "_q + failError.type());
++		}).send();
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Setting username timed out."_q);
++		});
++		return;
++	}
++	if (name == u"clear_chat_history"_q) {
++		auto forEveryone = false;
++		if (!ParseBool(
++				args,
++				u"for_everyone"_q,
++				false,
++				&forEveryone,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		state->forEveryone = forEveryone;
++		QTimer::singleShot(50000, &Core::App(), [=] {
++			FinishGroupAdminError(
++				state,
++				u"Clearing chat history timed out."_q);
++		});
++		if (chat) {
++			ContinueClearBasicHistory(state);
++		} else {
++			using Flag = MTPchannels_DeleteHistory::Flag;
++			const auto flags = forEveryone
++				? Flag::f_for_everyone
++				: Flag(0);
++			session->api().request(MTPchannels_DeleteHistory(
++				MTP_flags(flags),
++				channel->inputChannel(),
++				MTP_int(0)
++			)).done([=](const MTPUpdates &result) {
++				if (state->finished) {
++					return;
++				}
++				const auto strongNow = state->session.get();
++				if (!strongNow) {
++					FinishGroupAdminError(
++						state,
++						u"Session was closed."_q);
++					return;
++				}
++				strongNow->api().applyUpdates(result);
++				if (const auto history =
++						strongNow->data().historyLoaded(state->peerId)) {
++					history->clear(History::ClearType::ClearHistory);
++				}
++				auto response = QJsonObject();
++				response.insert(u"cleared"_q, true);
++				response.insert(u"chat_id"_q, state->chatId);
++				response.insert(u"title"_q, state->title);
++				response.insert(u"type"_q, state->type);
++				response.insert(u"for_everyone"_q, state->forEveryone);
++				FinishGroupAdminOk(state, response);
++			}).fail([=](const MTP::Error &failError) {
++				FinishGroupAdminError(
++					state,
++					u"Clear history failed: "_q
++					+ failError.type());
++			}).send();
++		}
++		return;
++	}
++	if (name == u"delete_chat"_q) {
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Deleting chat timed out."_q);
++		});
++		const auto finishDeleted = [=]() {
++			if (state->finished) {
++				return;
++			}
++			const auto strongNow = state->session.get();
++			if (!strongNow) {
++				FinishGroupAdminError(state, u"Session was closed."_q);
++				return;
++			}
++			if (const auto peerFinal =
++					strongNow->data().peer(state->peerId).get()) {
++				strongNow->data().deleteConversationLocally(
++					not_null<PeerData*>(peerFinal));
++			}
++			auto response = QJsonObject();
++			response.insert(u"deleted"_q, true);
++			response.insert(u"chat_id"_q, state->chatId);
++			response.insert(u"title"_q, state->title);
++			response.insert(u"type"_q, state->type);
++			FinishGroupAdminOk(state, response);
++		};
++		if (chat) {
++			session->api().request(MTPmessages_DeleteChat(
++				chat->inputChat()
++			)).done([=](const MTPBool &result) {
++				if (state->finished) {
++					return;
++				}
++				if (!mtpIsTrue(result)) {
++					FinishGroupAdminError(
++						state,
++						u"Delete chat failed."_q);
++					return;
++				}
++				finishDeleted();
++			}).fail([=](const MTP::Error &failError) {
++				FinishGroupAdminError(
++					state,
++					u"Delete chat failed: "_q + failError.type());
++			}).send();
++		} else {
++			session->api().request(MTPchannels_DeleteChannel(
++				channel->inputChannel()
++			)).done([=](const MTPUpdates &result) {
++				if (state->finished) {
++					return;
++				}
++				const auto strongNow = state->session.get();
++				if (!strongNow) {
++					FinishGroupAdminError(
++						state,
++						u"Session was closed."_q);
++					return;
++				}
++				strongNow->api().applyUpdates(result);
++				finishDeleted();
++			}).fail([=](const MTP::Error &failError) {
++				FinishGroupAdminError(
++					state,
++					u"Delete chat failed: "_q + failError.type());
++			}).send();
++		}
++		return;
++	}
++	if (name == u"migrate_chat_to_supergroup"_q) {
++		if (!chat) {
++			done(Error(
++				u"migrate_chat_to_supergroup is only supported for "
++				u"basic groups."_q));
++			return;
++		}
++		const auto state = std::make_shared<GroupAdminState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->peerId = peerId;
++		state->chatId = chatId;
++		state->title = title;
++		state->type = type;
++		QTimer::singleShot(30000, &Core::App(), [=] {
++			FinishGroupAdminError(state, u"Migrating chat timed out."_q);
++		});
++		session->api().migrateChat(
++			not_null<ChatData*>(chat),
++			[=](not_null<ChannelData*> channelNow) {
++				if (state->finished) {
++					return;
++				}
++				auto response = QJsonObject();
++				response.insert(u"migrated"_q, true);
++				response.insert(u"chat_id"_q, state->chatId);
++				response.insert(u"title"_q, state->title);
++				response.insert(
++					u"new_chat_id"_q,
++					QString::number(channelNow->id.value));
++				response.insert(u"new_title"_q, channelNow->name());
++				response.insert(u"new_type"_q, PeerType(channelNow));
++				FinishGroupAdminOk(state, response);
++			},
++			[=](const QString &failError) {
++				FinishGroupAdminError(
++					state,
++					u"Migrate chat failed: "_q + failError);
++			});
++		return;
++	}
++	done(Error(u"Unknown group admin command."_q));
++}
++
++
++} // namespace
++
++void ExecuteExtendedCommands(
++		const QString &name,
++		const QJsonObject &args,
++		Callback done) {
++	if (name == u"passkey_register_start"_q
++		|| name == u"passkey_register_submit"_q
++		|| name == u"passkey_list"_q
++		|| name == u"passkey_delete"_q) {
++		ExecutePasskeyRegisterCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"send_video"_q
++		|| name == u"send_animation"_q
++		|| name == u"send_audio"_q
++		|| name == u"send_video_note"_q) {
++		RunExtraLocalSend(name, args, std::move(done));
++		return;
++	}
++	if (name == u"add_contact"_q || name == u"delete_contact"_q) {
++		RunContactCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"import_contacts"_q || name == u"delete_contacts"_q) {
++		RunBatchContactCommands(name, args, std::move(done));
++		return;
++	}
++	if (name == u"send_story"_q) {
++		RunStoryCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"list_my_stories"_q
++		|| name == u"delete_story"_q
++		|| name == u"edit_story"_q) {
++		RunStoryManageCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"switch_account"_q) {
++		RunSwitchAccountCommand(args, std::move(done));
++		return;
++	}
++	if (name == u"promote_chat_member"_q
++		|| name == u"demote_chat_member"_q
++		|| name == u"set_chat_member_rank"_q
++		|| name == u"restrict_chat_member"_q
++		|| name == u"unban_chat_member"_q
++		|| name == u"get_chat_member"_q
++		|| name == u"set_chat_username"_q
++		|| name == u"clear_chat_history"_q
++		|| name == u"delete_chat"_q
++		|| name == u"migrate_chat_to_supergroup"_q) {
++		RunGroupAdminCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"edit_message_media"_q) {
++		RunEditMediaCommand(name, args, std::move(done));
++		return;
++	}
++	if (name == u"get_chat_settings"_q) {
++		auto error = QString();
++		const auto session = LookupSession(args, &error);
++		if (!session) {
++			done(Error(error));
++			return;
++		}
++		const auto chatValue = args.value(u"chat"_q);
++		if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++			done(Error(u"chat is required and must be a non-empty string."_q));
++			return;
++		}
++		auto fetch = false;
++		if (!ParseBool(args, u"fetch"_q, false, &fetch, &error)) {
++			done(Error(error));
++			return;
++		}
++		const auto peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		if (!peer->isChat() && !peer->isChannel()) {
++			done(Error(
++				u"get_chat_settings is only available for groups and "
++				u"channels."_q));
++			return;
++		}
++		const auto build = [=]() -> QJsonObject {
++			auto result = QJsonObject();
++			result.insert(u"chat_id"_q, QString::number(peer->id.value));
++			result.insert(u"type"_q, PeerType(peer));
++			result.insert(u"title"_q, peer->name());
++			result.insert(u"username"_q, peer->username());
++			if (const auto photoId = peer->userpicPhotoId()) {
++				result.insert(u"photo_id"_q, QString::number(photoId));
++			}
++			result.insert(u"is_forum"_q, peer->isForum());
++			result.insert(u"is_broadcast"_q, peer->isBroadcast());
++			result.insert(u"is_megagroup"_q, peer->isMegagroup());
++			result.insert(
++				u"allows_forwarding"_q,
++				peer->allowsForwarding());
++			result.insert(u"ttl_period"_q, int(peer->messagesTTL()));
++			if (const auto chat = peer->asChat()) {
++				result.insert(u"is_public"_q, false);
++				result.insert(u"am_in"_q, chat->amIn());
++				result.insert(u"am_creator"_q, chat->amCreator());
++				result.insert(
++					u"has_admin_rights"_q,
++					chat->hasAdminRights());
++				result.insert(u"slowmode_seconds"_q, 0);
++				result.insert(
++					u"has_welcome_messages"_q,
++					chat->hasWelcomeMessages());
++				result.insert(u"members_count"_q, chat->count);
++				result.insert(u"invite_link"_q, chat->inviteLink());
++				result.insert(
++					u"default_restrictions"_q,
++					RestrictionsToJson(chat->defaultRestrictions()));
++				result.insert(
++					u"admin_rights"_q,
++					AdminRightsToJson(chat->adminRights()));
++				result.insert(
++					u"can_add_members"_q,
++					chat->canAddMembers());
++				result.insert(
++					u"anyone_can_add_members"_q,
+ 					chat->anyoneCanAddMembers());
+ 				result.insert(
+ 					u"can_edit_information"_q,
+@@ -10718,6 +12232,15 @@ void ExecuteExtendedCommands(
+ 				return;
+ 			}
+ 		}
++		auto link = QString();
++		const auto linkValue = args.value(u"link"_q);
++		if (!linkValue.isUndefined() && !linkValue.isNull()) {
++			if (!linkValue.isString()) {
++				done(Error(u"link must be a string."_q));
++				return;
++			}
++			link = linkValue.toString().trimmed();
++		}
+ 		const auto peer = FindPeer(session, chatValue.toString());
+ 		if (!peer) {
+ 			done(Error(
+@@ -10749,7 +12272,7 @@ void ExecuteExtendedCommands(
+ 		RequestInviteImporters(
+ 			session,
+ 			peer,
+-			QString(),
++			link,
+ 			query,
+ 			limit,
+ 			offsetDate,
+@@ -17552,6 +19075,11 @@ void ExecuteExtendedCommands(
+ 			}
+ 			query = queryValue.toString().trimmed();
+ 		}
++		auto eventsFilter = MTPDchannelAdminLogEventsFilter::Flags(0);
++		if (!ParseAdminLogEventsFilterArg(args, &eventsFilter, &error)) {
++			done(Error(error));
++			return;
++		}
+ 		const auto peer = FindPeer(session, chatValue.toString());
+ 		if (!peer) {
+ 			done(Error(
+@@ -17611,6 +19139,7 @@ void ExecuteExtendedCommands(
+ 			Callback done;
+ 			QString chatId;
+ 			QString query;
++			QJsonArray eventsFilter;
+ 			int limit = 50;
+ 			bool finished = false;
+ 		};
+@@ -17620,6 +19149,15 @@ void ExecuteExtendedCommands(
+ 		state->chatId = QString::number(peer->id.value);
+ 		state->query = query;
+ 		state->limit = limit;
++		const auto eventsFilterValue = args.value(u"events_filter"_q);
++		if (eventsFilterValue.isArray()
++			&& !eventsFilterValue.toArray().isEmpty()) {
++			auto filterNames = QJsonArray();
++			for (const auto &item : eventsFilterValue.toArray()) {
++				filterNames.append(item.toString().trimmed().toLower());
++			}
++			state->eventsFilter = filterNames;
++		}
+ 		using Flag = MTPchannels_GetAdminLog::Flag;
+ 		auto flags = MTPchannels_GetAdminLog::Flags(0);
+ 		if (!admins.isEmpty()) {
+@@ -17629,8 +19167,7 @@ void ExecuteExtendedCommands(
+ 			MTP_flags(flags),
+ 			channel->inputChannel(),
+ 			MTP_string(query),
+-			MTP_channelAdminLogEventsFilter(
+-				MTP_flags(MTPDchannelAdminLogEventsFilter::Flags(0))),
++			MTP_channelAdminLogEventsFilter(MTP_flags(eventsFilter)),
+ 			MTP_vector<MTPInputUser>(admins),
+ 			MTP_long(maxId),
+ 			MTP_long(minId),
+@@ -17663,6 +19200,11 @@ void ExecuteExtendedCommands(
+ 			if (!state->query.isEmpty()) {
+ 				response.insert(u"query"_q, state->query);
+ 			}
++			if (!state->eventsFilter.isEmpty()) {
++				response.insert(
++					u"events_filter"_q,
++					state->eventsFilter);
++			}
+ 			if (nextMaxId > 0) {
+ 				response.insert(
+ 					u"next_max_id"_q,
+-- 
+2.54.0.windows.1
+

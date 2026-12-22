@@ -1,0 +1,881 @@
+From 6e9875d3fb9498c3dd67ebe02718dd8f20ba6a49 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Wed, 23 Dec 2026 04:21:09 +0800
+Subject: [PATCH 30/30] Add archived/old featured sticker, stories-by-id, story
+ pinning and close friends commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 843 ++++++++++++++++++-
+ 1 file changed, 842 insertions(+), 1 deletion(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 47d22fa6dd..cdc85ea5fb 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -25921,6 +25921,829 @@ void RunGetMyStickersCommand(
+ 	}).send();
+ }
+ 
++[[nodiscard]] bool ParseStoryTargetPeer(
++		Main::Session *session,
++		const QJsonObject &args,
++		PeerData **peer,
++		QString *error) {
++	auto result = static_cast<PeerData*>(session->user());
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isUndefined() && !chatValue.isNull()) {
++		if (!chatValue.isString()
++			|| chatValue.toString().trimmed().isEmpty()) {
++			*error = u"chat must be a non-empty string."_q;
++			return false;
++		}
++		const auto found = FindPeer(session, chatValue.toString());
++		if (!found) {
++			*error = u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString();
++			return false;
++		}
++		result = found;
++	}
++	*peer = result;
++	return true;
++}
++
++[[nodiscard]] bool ParseStoryIdOrIdsArg(
++		const QJsonObject &args,
++		QVector<MTPint> *ids,
++		std::vector<int> *plain,
++		QString *error) {
++	const auto idValue = args.value(u"story_id"_q);
++	if (!idValue.isUndefined() && !idValue.isNull()) {
++		auto storyId = 0;
++		if (!ParseInt(
++				args,
++				u"story_id"_q,
++				0,
++				1,
++				0x7FFFFFFF,
++				&storyId,
++				error)) {
++			return false;
++		}
++		ids->push_back(MTP_int(storyId));
++		plain->push_back(storyId);
++		return true;
++	}
++	return ParseStoryIdListArg(
++		args,
++		u"story_ids"_q,
++		true,
++		false,
++		ids,
++		plain,
++		error);
++}
++
++[[nodiscard]] bool ParseRequiredBoolArg(
++		const QJsonObject &args,
++		const QString &name,
++		bool *value,
++		QString *error) {
++	const auto raw = args.value(name);
++	if (raw.isUndefined() || raw.isNull()) {
++		*error = name + u" is required and must be a boolean."_q;
++		return false;
++	}
++	return ParseBool(args, name, false, value, error);
++}
++
++void RunGetArchivedStickersCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto offsetId = uint64(0);
++	const auto offsetRaw = args.value(u"offset_id"_q);
++	if (!offsetRaw.isUndefined() && !offsetRaw.isNull()) {
++		auto ok = false;
++		if (offsetRaw.isString()) {
++			offsetId = offsetRaw.toString().trimmed().toULongLong(&ok);
++		} else if (offsetRaw.isDouble()) {
++			const auto number = offsetRaw.toDouble();
++			ok = qIsFinite(number)
++				&& number >= 0
++				&& number <= 9007199254740991.0
++				&& double(qint64(number)) == number;
++			if (ok) {
++				offsetId = uint64(qint64(number));
++			}
++		}
++		if (!ok) {
++			done(Error(
++				u"offset_id must be a non-negative integer or numeric string."_q));
++			return;
++		}
++	}
++	auto limit = 30;
++	auto stickersPerSet = 0;
++	auto masks = false;
++	if (!ParseInt(args, u"limit"_q, 30, 1, 100, &limit, &error)
++		|| !ParseInt(
++			args,
++			u"stickers_per_set"_q,
++			0,
++			0,
++			200,
++			&stickersPerSet,
++			&error)
++		|| !ParseBool(args, u"masks"_q, false, &masks, &error)) {
++		done(Error(error));
++		return;
++	}
++	struct ArchivedStickersState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		uint64 offsetId = 0;
++		int limit = 30;
++		int stickersPerSet = 0;
++		bool masks = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<ArchivedStickersState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->offsetId = offsetId;
++	state->limit = limit;
++	state->stickersPerSet = stickersPerSet;
++	state->masks = masks;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Loading archived stickers timed out."_q));
++	});
++	const auto flags = masks
++		? MTPmessages_GetArchivedStickers::Flag::f_masks
++		: MTPmessages_GetArchivedStickers::Flags(0);
++	session->api().request(MTPmessages_GetArchivedStickers(
++		MTP_flags(flags),
++		MTP_long(offsetId),
++		MTP_int(limit)
++	)).done([=](const MTPmessages_ArchivedStickers &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		const auto &data = result.data();
++		auto sets = QJsonArray();
++		for (const auto &raw : data.vsets().v) {
++			const auto set = strong->data().stickers().feedSet(raw);
++			sets.append(SerializeStickerSetSearchResult(
++				set.get(),
++				state->stickersPerSet));
++		}
++		auto response = QJsonObject();
++		response.insert(u"sets"_q, sets);
++		response.insert(u"count"_q, int(sets.size()));
++		response.insert(u"total"_q, int(data.vcount().v));
++		response.insert(u"offset_id"_q, QString::number(state->offsetId));
++		response.insert(u"limit"_q, state->limit);
++		response.insert(u"masks"_q, state->masks);
++		response.insert(u"stickers_per_set"_q, state->stickersPerSet);
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Get archived stickers failed: "_q + failError.type()));
++	}).send();
++}
++
++void RunGetOldFeaturedStickersCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto limit = 50;
++	auto offset = 0;
++	auto stickersPerSet = 0;
++	if (!ParseInt(args, u"limit"_q, 50, 1, 200, &limit, &error)
++		|| !ParseInt(
++			args,
++			u"offset"_q,
++			0,
++			0,
++			1000000,
++			&offset,
++			&error)
++		|| !ParseInt(
++			args,
++			u"stickers_per_set"_q,
++			0,
++			0,
++			200,
++			&stickersPerSet,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	struct OldFeaturedState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		int limit = 50;
++		int offset = 0;
++		int stickersPerSet = 0;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<OldFeaturedState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->limit = limit;
++	state->offset = offset;
++	state->stickersPerSet = stickersPerSet;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Loading old featured stickers timed out."_q));
++	});
++	session->api().request(MTPmessages_GetOldFeaturedStickers(
++		MTP_int(offset),
++		MTP_int(limit),
++		MTP_long(0)
++	)).done([=](const MTPmessages_FeaturedStickers &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto response = QJsonObject();
++		auto sets = QJsonArray();
++		auto total = 0;
++		auto countTotal = 0;
++		auto hash = uint64(0);
++		auto premium = false;
++		auto unread = QJsonArray();
++		auto notModified = false;
++		result.match(
++			[&](const MTPDmessages_featuredStickersNotModified &data) {
++				notModified = true;
++				countTotal = int(data.vcount().v);
++			},
++			[&](const MTPDmessages_featuredStickers &data) {
++				hash = data.vhash().v;
++				countTotal = int(data.vcount().v);
++				premium = data.is_premium();
++				total = int(data.vsets().v.size());
++				for (const auto &id : data.vunread().v) {
++					unread.append(QString::number(id.v));
++				}
++				auto added = 0;
++				for (auto i = state->offset; i < total; ++i) {
++					if (added >= state->limit) {
++						break;
++					}
++					const auto set = strong->data().stickers().feedSet(
++						data.vsets().v[i]);
++					sets.append(SerializeStickerSetSearchResult(
++						set.get(),
++						state->stickersPerSet));
++					++added;
++				}
++			});
++		response.insert(u"sets"_q, sets);
++		response.insert(u"count"_q, int(sets.size()));
++		response.insert(u"total"_q, total);
++		response.insert(u"count_total"_q, countTotal);
++		response.insert(u"hash"_q, QString::number(hash));
++		response.insert(u"premium"_q, premium);
++		response.insert(u"unread"_q, unread);
++		response.insert(u"offset"_q, state->offset);
++		response.insert(u"limit"_q, state->limit);
++		response.insert(u"stickers_per_set"_q, state->stickersPerSet);
++		if (notModified) {
++			response.insert(u"not_modified"_q, true);
++		}
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Get old featured stickers failed: "_q
++			+ failError.type()));
++	}).send();
++}
++
++void RunToggleStoryPinnedCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto peer = static_cast<PeerData*>(nullptr);
++	if (!ParseStoryTargetPeer(session, args, &peer, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto ids = QVector<MTPint>();
++	auto plain = std::vector<int>();
++	if (!ParseStoryIdOrIdsArg(args, &ids, &plain, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto pinned = false;
++	if (!ParseRequiredBoolArg(args, u"pinned"_q, &pinned, &error)) {
++		done(Error(error));
++		return;
++	}
++	struct TogglePinnedState {
++		base::weak_ptr<Main::Session> session;
++		PeerId peerId = 0;
++		Callback done;
++		bool pinned = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<TogglePinnedState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->peerId = peer->id;
++	state->done = std::move(done);
++	state->pinned = pinned;
++	const auto chatId = QString::number(peer->id.value);
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Toggle story pinned timed out."_q));
++	});
++	session->api().request(MTPstories_TogglePinned(
++		peer->input(),
++		MTP_vector<MTPint>(ids),
++		MTP_bool(pinned)
++	)).done([=](const MTPVector<MTPint> &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto &stories = strong->data().stories();
++		auto changed = QJsonArray();
++		for (const auto &id : result.v) {
++			changed.append(int(id.v));
++			if (const auto maybe = stories.lookup({
++					state->peerId,
++					StoryId(id.v) })) {
++				(*maybe)->setInProfile(state->pinned);
++			}
++		}
++		auto response = QJsonObject();
++		response.insert(u"updated"_q, true);
++		response.insert(u"chat_id"_q, chatId);
++		response.insert(u"pinned"_q, state->pinned);
++		response.insert(u"story_ids"_q, changed);
++		response.insert(u"count"_q, int(changed.size()));
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Toggle story pinned failed: "_q + failError.type()));
++	}).send();
++}
++
++void RunToggleStoryPinnedToTopCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto peer = static_cast<PeerData*>(nullptr);
++	if (!ParseStoryTargetPeer(session, args, &peer, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto ids = QVector<MTPint>();
++	auto plain = std::vector<int>();
++	if (!ParseStoryIdOrIdsArg(args, &ids, &plain, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto pinned = false;
++	if (!ParseRequiredBoolArg(args, u"pinned"_q, &pinned, &error)) {
++		done(Error(error));
++		return;
++	}
++	struct TogglePinnedToTopState {
++		base::weak_ptr<Main::Session> session;
++		PeerId peerId = 0;
++		Callback done;
++		std::vector<int> requested;
++		bool pinned = false;
++		bool started = false;
++		bool finished = false;
++		rpl::lifetime lifetime;
++	};
++	const auto state = std::make_shared<TogglePinnedToTopState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->peerId = peer->id;
++	state->done = std::move(done);
++	state->requested = plain;
++	state->pinned = pinned;
++	const auto chatId = QString::number(peer->id.value);
++	const auto fail = [=](const QString &message) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		state->done(Error(message));
++	};
++	const auto start = [=]() {
++		if (state->started || state->finished) {
++			return;
++		}
++		const auto strong = state->session.get();
++		if (!strong) {
++			fail(u"Session was closed."_q);
++			return;
++		}
++		state->started = true;
++		state->lifetime.destroy();
++		auto &stories = strong->data().stories();
++		const auto &current = stories.albumIds(
++			state->peerId,
++			Data::kStoriesAlbumIdSaved).pinnedToTop;
++		auto existing = std::vector<int>();
++		existing.reserve(current.size());
++		for (const auto id : current) {
++			existing.push_back(int(id));
++		}
++		auto next = existing;
++		if (state->pinned) {
++			for (const auto id : state->requested) {
++				if (!ranges::contains(next, id)) {
++					next.push_back(id);
++				}
++			}
++			ranges::sort(next, ranges::greater());
++			const auto maximum = stories.maxPinnedCount();
++			if (int(next.size()) > maximum) {
++				fail(u"Too many pinned-to-top stories (maximum is "_q
++					+ QString::number(maximum) + u")."_q);
++				return;
++			}
++		} else {
++			auto kept = std::vector<int>();
++			for (const auto id : next) {
++				if (!ranges::contains(state->requested, id)) {
++					kept.push_back(id);
++				}
++			}
++			next = std::move(kept);
++		}
++		auto mtpList = QVector<MTPint>();
++		mtpList.reserve(int(next.size()));
++		for (const auto id : next) {
++			mtpList.push_back(MTP_int(id));
++		}
++		const auto requestedIds = state->requested;
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Toggle story pinned to top timed out."_q));
++		});
++		strong->api().request(MTPstories_TogglePinnedToTop(
++			strong->data().peer(state->peerId)->input(),
++			MTP_vector<MTPint>(mtpList)
++		)).done([=] {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			const auto now = state->session.get();
++			if (!now) {
++				state->done(Error(u"Session was closed."_q));
++				return;
++			}
++			auto &nowStories = now->data().stories();
++			for (const auto id : existing) {
++				if (!ranges::contains(next, id)) {
++					if (const auto maybe = nowStories.lookup({
++							state->peerId,
++							StoryId(id) })) {
++						(*maybe)->setPinnedToTop(false);
++					}
++				}
++			}
++			auto list = QJsonArray();
++			for (const auto id : next) {
++				list.append(id);
++				if (const auto maybe = nowStories.lookup({
++						state->peerId,
++						StoryId(id) })) {
++					(*maybe)->setPinnedToTop(true);
++				}
++			}
++			auto requested = QJsonArray();
++			for (const auto id : requestedIds) {
++				requested.append(id);
++			}
++			auto response = QJsonObject();
++			response.insert(u"updated"_q, true);
++			response.insert(u"chat_id"_q, chatId);
++			response.insert(u"pinned"_q, state->pinned);
++			response.insert(u"story_ids"_q, requested);
++			response.insert(u"pinned_to_top"_q, list);
++			response.insert(u"count"_q, int(list.size()));
++			state->done(Ok(response));
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(
++				u"Toggle story pinned to top failed: "_q
++				+ failError.type()));
++		}).send();
++	};
++	if (session->data().stories().albumIdsCountKnown(
++			peer->id,
++			Data::kStoriesAlbumIdSaved)) {
++		start();
++		return;
++	}
++	session->data().stories().albumIdsChanged()
++		| rpl::on_next([=](auto &&) {
++			const auto strong = state->session.get();
++			if (strong
++				&& strong->data().stories().albumIdsCountKnown(
++					state->peerId,
++					Data::kStoriesAlbumIdSaved)) {
++				start();
++			}
++		}, state->lifetime);
++	session->data().stories().albumIdsLoadMore(
++		peer->id,
++		Data::kStoriesAlbumIdSaved);
++	QTimer::singleShot(kFetchTimeoutMs, &Core::App(), [=] {
++		if (!state->started && !state->finished) {
++			fail(u"Loading pinned stories timed out."_q);
++		}
++	});
++}
++
++void RunGetStoriesByIdCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	auto ids = QVector<MTPint>();
++	auto plain = std::vector<int>();
++	if (!ParseStoryIdOrIdsArg(args, &ids, &plain, &error)) {
++		done(Error(error));
++		return;
++	}
++	auto fetch = true;
++	if (!ParseBool(args, u"fetch"_q, true, &fetch, &error)) {
++		done(Error(error));
++		return;
++	}
++	struct StoriesByIdState {
++		base::weak_ptr<Main::Session> session;
++		PeerId peerId = 0;
++		Callback done;
++		std::vector<int> ids;
++		int pending = 0;
++		bool finished = false;
++		rpl::lifetime lifetime;
++	};
++	const auto state = std::make_shared<StoriesByIdState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->peerId = peer->id;
++	state->done = std::move(done);
++	state->ids = plain;
++	const auto finish = [=]() {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		const auto peerData = strong->data().peer(state->peerId).get();
++		if (!peerData) {
++			state->done(Error(u"Story peer is not available."_q));
++			return;
++		}
++		auto &stories = strong->data().stories();
++		auto items = QJsonArray();
++		auto missing = QJsonArray();
++		for (const auto id : state->ids) {
++			if (const auto maybe = stories.lookup({
++					state->peerId,
++					StoryId(id) })) {
++				items.append(SerializeStory(peerData, (*maybe).get()));
++			} else {
++				missing.append(id);
++			}
++		}
++		auto response = QJsonObject();
++		response.insert(u"chat_id"_q, QString::number(state->peerId.value));
++		response.insert(u"title"_q, peerData->name());
++		response.insert(u"stories"_q, items);
++		response.insert(u"count"_q, int(items.size()));
++		response.insert(u"missing_ids"_q, missing);
++		response.insert(u"missing_count"_q, int(missing.size()));
++		state->done(Ok(response));
++	};
++	if (!fetch) {
++		finish();
++		return;
++	}
++	auto &stories = session->data().stories();
++	auto toResolve = std::vector<FullStoryId>();
++	for (const auto id : plain) {
++		const auto full = FullStoryId{ peer->id, StoryId(id) };
++		if (!stories.lookup(full)) {
++			toResolve.push_back(full);
++		}
++	}
++	if (toResolve.empty()) {
++		finish();
++		return;
++	}
++	state->pending = int(toResolve.size());
++	QTimer::singleShot(kFetchTimeoutMs, &Core::App(), [=] {
++		finish();
++	});
++	for (const auto &full : toResolve) {
++		stories.resolve(full, [=] {
++			if (state->finished) {
++				return;
++			}
++			if (--state->pending <= 0) {
++				finish();
++			}
++		});
++	}
++}
++
++void RunEditCloseFriendsCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto usersValue = args.value(u"users"_q);
++	if (!usersValue.isArray()) {
++		done(Error(u"users is required and must be an array."_q));
++		return;
++	}
++	const auto array = usersValue.toArray();
++	if (array.size() > 1000) {
++		done(Error(u"users must contain at most 1000 entries."_q));
++		return;
++	}
++	auto peers = std::vector<PeerData*>();
++	auto seen = std::vector<PeerId>();
++	for (auto i = 0; i != array.size(); ++i) {
++		const auto item = array[i];
++		auto text = QString();
++		if (item.isString()) {
++			text = item.toString().trimmed();
++		} else if (item.isDouble()) {
++			const auto number = item.toDouble();
++			if (qIsFinite(number)
++				&& number > 0
++				&& number <= 9007199254740991.0
++				&& double(qint64(number)) == number) {
++				text = QString::number(qint64(number));
++			}
++		}
++		if (text.isEmpty()) {
++			done(Error(
++				u"users["_q + QString::number(i)
++				+ u"] must be a user id, @username or numeric string."_q));
++			return;
++		}
++		const auto found = FindPeer(session, text);
++		if (!found) {
++			done(Error(
++				u"User not found in the loaded chat list: "_q + text));
++			return;
++		} else if (!found->isUser()) {
++			done(Error(u"Not a user account: "_q + text));
++			return;
++		}
++		if (!ranges::contains(seen, found->id)) {
++			seen.push_back(found->id);
++			peers.push_back(found);
++		}
++	}
++	struct CloseFriendsState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		std::vector<PeerId> peerIds;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<CloseFriendsState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->peerIds = seen;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Editing close friends timed out."_q));
++	});
++	auto ids = QVector<MTPlong>();
++	ids.reserve(int(peers.size()));
++	for (const auto user : peers) {
++		ids.push_back(peerToBareMTPInt(user->id));
++	}
++	session->api().request(MTPcontacts_EditCloseFriends(
++		MTP_vector<MTPlong>(ids)
++	)).done([=](const MTPBool &) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto &data = strong->data();
++		data.enumerateUsers([&](not_null<UserData*> user) {
++			const auto is = ranges::contains(
++				state->peerIds,
++				user->id);
++			if (user->isCloseFriend() != is) {
++				user->setIsCloseFriend(is);
++			}
++		});
++		auto users = QJsonArray();
++		for (const auto peerId : state->peerIds) {
++			if (const auto peerData = data.peer(peerId).get()) {
++				auto item = QJsonObject();
++				item.insert(
++					u"user_id"_q,
++					QString::number(peerId.value));
++				item.insert(u"name"_q, peerData->name());
++				item.insert(u"username"_q, peerData->username());
++				users.append(item);
++			}
++		}
++		auto response = QJsonObject();
++		response.insert(u"updated"_q, true);
++		response.insert(u"users"_q, users);
++		response.insert(u"count"_q, int(users.size()));
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Edit close friends failed: "_q + failError.type()));
++	}).send();
++}
++
+ void RunReadFeaturedStickersCommand(
+ 		const QJsonObject &args,
+ 		Callback done) {
+@@ -29040,6 +29863,18 @@ void RunExtraVariantCommand(
+ 		RunGetAttachedStickersCommand(args, std::move(done));
+ 	} else if (name == u"get_suggested_dialog_filters"_q) {
+ 		RunGetSuggestedDialogFiltersCommand(args, std::move(done));
++	} else if (name == u"get_archived_stickers"_q) {
++		RunGetArchivedStickersCommand(args, std::move(done));
++	} else if (name == u"get_old_featured_stickers"_q) {
++		RunGetOldFeaturedStickersCommand(args, std::move(done));
++	} else if (name == u"toggle_story_pinned"_q) {
++		RunToggleStoryPinnedCommand(args, std::move(done));
++	} else if (name == u"toggle_story_pinned_to_top"_q) {
++		RunToggleStoryPinnedToTopCommand(args, std::move(done));
++	} else if (name == u"get_stories_by_id"_q) {
++		RunGetStoriesByIdCommand(args, std::move(done));
++	} else if (name == u"edit_close_friends"_q) {
++		RunEditCloseFriendsCommand(args, std::move(done));
+ 	}
+ }
+ 
+@@ -29163,7 +29998,13 @@ void ExecuteExtendedCommands(
+ 		|| name == u"get_emoji_keywords"_q
+ 		|| name == u"get_emoji_keywords_languages"_q
+ 		|| name == u"get_attached_stickers"_q
+-		|| name == u"get_suggested_dialog_filters"_q) {
++		|| name == u"get_suggested_dialog_filters"_q
++		|| name == u"get_archived_stickers"_q
++		|| name == u"get_old_featured_stickers"_q
++		|| name == u"toggle_story_pinned"_q
++		|| name == u"toggle_story_pinned_to_top"_q
++		|| name == u"get_stories_by_id"_q
++		|| name == u"edit_close_friends"_q) {
+ 		RunExtraVariantCommand(name, args, std::move(done));
+ 		return;
+ 	}
+-- 
+2.54.0.windows.1
+

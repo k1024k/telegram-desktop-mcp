@@ -1,0 +1,478 @@
+From d5f8dd6b35f4df09fe3ad549b544c07596097e48 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 17:01:22 +0800
+Subject: [PATCH 20/30] Add resolve_phone, get_peer_settings and check_username
+ commands
+
+---
+ Telegram/SourceFiles/control/control_api.cpp | 427 +++++++++++++++++--
+ 1 file changed, 393 insertions(+), 34 deletions(-)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index 59291d7751..6aec6cd3ff 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -19022,6 +19022,50 @@ void RunGetMessageRepliesCommand(
+ 	}).send();
+ }
+ 
++[[nodiscard]] QJsonObject BuildResolvedPeerResponse(
++		PeerData *peer,
++		const QString &input) {
++	auto response = SerializePeerChat(not_null<PeerData*>(peer));
++	response.insert(u"resolved"_q, true);
++	response.insert(u"query"_q, input);
++	response.insert(u"peer_id"_q, QString::number(peer->id.value));
++	response.insert(u"name"_q, peer->name());
++	response.insert(u"about"_q, peer->about());
++	response.insert(u"verified"_q, peer->isVerified());
++	response.insert(u"premium"_q, peer->isPremium());
++	response.insert(u"bot"_q, peer->isBot());
++	response.insert(u"is_self"_q, peer->isSelf());
++	if (const auto user = peer->asUser()) {
++		response.insert(
++			u"user_id"_q,
++			QString::number(user->id.value));
++		response.insert(u"is_contact"_q, user->isContact());
++		response.insert(u"phone"_q, user->phone());
++	}
++	if (const auto channel = peer->asChannel()) {
++		response.insert(u"broadcast"_q, channel->isBroadcast());
++		response.insert(u"megagroup"_q, channel->isMegagroup());
++		response.insert(u"forum"_q, channel->isForum());
++		response.insert(u"is_public"_q, channel->isPublic());
++		response.insert(u"am_in"_q, channel->amParticipant());
++		response.insert(u"am_creator"_q, channel->amCreator());
++		response.insert(
++			u"members_count_known"_q,
++			channel->membersCountKnown());
++		if (channel->membersCountKnown()) {
++			response.insert(
++				u"members_count"_q,
++				channel->membersCount());
++		}
++		auto usernames = QJsonArray();
++		for (const auto &name : channel->usernames()) {
++			usernames.append(name);
++		}
++		response.insert(u"usernames"_q, usernames);
++	}
++	return response;
++}
++
+ void RunResolveUsernameCommand(
+ 		const QJsonObject &args,
+ 		Callback done) {
+@@ -19054,46 +19098,352 @@ void RunResolveUsernameCommand(
+ 				done(Error(resolveError));
+ 				return;
+ 			}
+-			auto response = SerializePeerChat(not_null<PeerData*>(peer));
+-			response.insert(u"resolved"_q, true);
+-			response.insert(u"query"_q, input);
+-			response.insert(u"peer_id"_q, QString::number(peer->id.value));
+-			response.insert(u"name"_q, peer->name());
+-			response.insert(u"about"_q, peer->about());
+-			response.insert(u"verified"_q, peer->isVerified());
+-			response.insert(u"premium"_q, peer->isPremium());
+-			response.insert(u"bot"_q, peer->isBot());
+-			response.insert(u"is_self"_q, peer->isSelf());
+-			if (const auto user = peer->asUser()) {
++			done(Ok(BuildResolvedPeerResponse(peer, input)));
++		});
++}
++
++void RunResolvePhoneCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto rawValue = args.value(u"phone"_q);
++	if (rawValue.isUndefined() || rawValue.isNull()) {
++		rawValue = args.value(u"query"_q);
++	}
++	if (!rawValue.isString() || rawValue.toString().trimmed().isEmpty()) {
++		done(Error(
++			u"phone is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto input = rawValue.toString().trimmed();
++	auto phone = QString();
++	for (const auto c : input) {
++		if (c >= '0' && c <= '9') {
++			phone.append(c);
++		} else if (c != ' '
++			&& c != '-'
++			&& c != '('
++			&& c != ')'
++			&& c != '+') {
++			done(Error(u"Invalid phone number: "_q + input));
++			return;
++		}
++	}
++	if (phone.isEmpty()) {
++		done(Error(u"Invalid phone number: "_q + input));
++		return;
++	}
++	struct PhoneResolveState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString input;
++		QString phone;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<PhoneResolveState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->input = input;
++	state->phone = phone;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Resolving phone timed out."_q));
++	});
++	session->api().request(MTPcontacts_ResolvePhone(
++		MTP_string(phone)
++	)).done([=](const MTPcontacts_ResolvedPeer &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		const auto &data = result.data();
++		strong->data().processUsers(data.vusers());
++		strong->data().processChats(data.vchats());
++		const auto peerId = peerFromMTP(data.vpeer());
++		const auto peer = peerId
++			? strong->data().peerLoaded(peerId)
++			: nullptr;
++		if (!peer) {
++			state->done(Error(
++				u"Phone number not found: "_q + state->input));
++			return;
++		}
++		auto response = BuildResolvedPeerResponse(peer, state->input);
++		response.insert(u"normalized_phone"_q, state->phone);
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Failed to resolve phone: "_q + failError.type()));
++	}).send();
++}
++
++void RunGetPeerSettingsCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	struct PeerSettingsState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString chatId;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<PeerSettingsState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->chatId = QString::number(peer->id.value);
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Loading peer settings timed out."_q));
++	});
++	session->api().request(MTPmessages_GetPeerSettings(
++		peer->input()
++	)).done([=](const MTPmessages_PeerSettings &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto response = QJsonObject();
++		response.insert(u"chat_id"_q, state->chatId);
++		result.match([&](const MTPDmessages_peerSettings &data) {
++			strong->data().processUsers(data.vusers());
++			strong->data().processChats(data.vchats());
++			data.vsettings().match([&](const MTPDpeerSettings &s) {
++				response.insert(u"report_spam"_q, s.is_report_spam());
++				response.insert(u"add_contact"_q, s.is_add_contact());
++				response.insert(u"block_contact"_q, s.is_block_contact());
++				response.insert(u"share_contact"_q, s.is_share_contact());
+ 				response.insert(
+-					u"user_id"_q,
+-					QString::number(user->id.value));
+-				response.insert(u"is_contact"_q, user->isContact());
+-				response.insert(u"phone"_q, user->phone());
+-			}
+-			if (const auto channel = peer->asChannel()) {
+-				response.insert(u"broadcast"_q, channel->isBroadcast());
+-				response.insert(u"megagroup"_q, channel->isMegagroup());
+-				response.insert(u"forum"_q, channel->isForum());
+-				response.insert(u"is_public"_q, channel->isPublic());
+-				response.insert(u"am_in"_q, channel->amParticipant());
+-				response.insert(u"am_creator"_q, channel->amCreator());
++					u"need_contacts_exception"_q,
++					s.is_need_contacts_exception());
++				response.insert(u"report_geo"_q, s.is_report_geo());
++				response.insert(u"autoarchived"_q, s.is_autoarchived());
++				response.insert(u"invite_members"_q, s.is_invite_members());
+ 				response.insert(
+-					u"members_count_known"_q,
+-					channel->membersCountKnown());
+-				if (channel->membersCountKnown()) {
++					u"request_chat_broadcast"_q,
++					s.is_request_chat_broadcast());
++				response.insert(
++					u"business_bot_paused"_q,
++					s.is_business_bot_paused());
++				response.insert(
++					u"business_bot_can_reply"_q,
++					s.is_business_bot_can_reply());
++				response.insert(u"spam"_q, s.is_spam());
++				if (const auto distance = s.vgeo_distance()) {
++					response.insert(u"geo_distance"_q, int(distance->v));
++				}
++				const auto requestTitle =
++					qs(s.vrequest_chat_title().value_or_empty());
++				if (!requestTitle.isEmpty()) {
++					response.insert(u"request_chat_title"_q, requestTitle);
++				}
++				if (const auto date = s.vrequest_chat_date()) {
++					response.insert(u"request_chat_date"_q, int(date->v));
++				}
++				if (const auto botId = s.vbusiness_bot_id()) {
+ 					response.insert(
+-						u"members_count"_q,
+-						channel->membersCount());
++						u"business_bot_id"_q,
++						QString::number(botId->v));
+ 				}
+-				auto usernames = QJsonArray();
+-				for (const auto &name : channel->usernames()) {
+-					usernames.append(name);
++				const auto manageUrl = qs(
++					s.vbusiness_bot_manage_url().value_or_empty());
++				if (!manageUrl.isEmpty()) {
++					response.insert(
++						u"business_bot_manage_url"_q,
++						manageUrl);
+ 				}
+-				response.insert(u"usernames"_q, usernames);
+-			}
+-			done(Ok(response));
++				if (const auto stars = s.vcharge_paid_message_stars()) {
++					response.insert(
++						u"charge_paid_message_stars"_q,
++						QString::number(stars->v));
++				}
++				const auto country =
++					qs(s.vphone_country().value_or_empty());
++				if (!country.isEmpty()) {
++					response.insert(u"phone_country"_q, country);
++				}
++				const auto month =
++					qs(s.vregistration_month().value_or_empty());
++				if (!month.isEmpty()) {
++					response.insert(u"registration_month"_q, month);
++				}
++				if (const auto date = s.vname_change_date()) {
++					response.insert(
++						u"name_change_date"_q,
++						int(date->v));
++				}
++				if (const auto date = s.vphoto_change_date()) {
++					response.insert(
++						u"photo_change_date"_q,
++						int(date->v));
++				}
++				if (const auto inviter = s.vbot_inviter_id()) {
++					response.insert(
++						u"bot_inviter_id"_q,
++						QString::number(inviter->v));
++				}
++				if (const auto owner = s.vbot_owner_id()) {
++					response.insert(
++						u"bot_owner_id"_q,
++						QString::number(owner->v));
++				}
++			});
+ 		});
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Failed to load peer settings: "_q
++				+ failError.type()));
++	}).send();
++}
++
++void RunCheckUsernameCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto usernameValue = args.value(u"username"_q);
++	if (!usernameValue.isString()
++		|| usernameValue.toString().trimmed().isEmpty()) {
++		done(Error(
++			u"username is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto input = usernameValue.toString().trimmed();
++	const auto username = ExtractUsername(input);
++	if (username.isEmpty()) {
++		done(Error(u"Invalid username: "_q + input));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	const auto hasChat = !chatValue.isUndefined() && !chatValue.isNull();
++	if (hasChat
++		&& (!chatValue.isString()
++			|| chatValue.toString().trimmed().isEmpty())) {
++		done(Error(u"chat must be a non-empty string."_q));
++		return;
++	}
++	auto peer = (PeerData*)nullptr;
++	if (hasChat) {
++		peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		if (!peer->asChannel()) {
++			done(Error(u"chat must be a channel or supergroup."_q));
++			return;
++		}
++	}
++	struct CheckUsernameState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		QString username;
++		QString chatId;
++		bool channel = false;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<CheckUsernameState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->username = username;
++	state->channel = (peer != nullptr);
++	if (peer) {
++		state->chatId = QString::number(peer->id.value);
++	}
++	const auto finish = [=](const MTPBool &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		auto response = QJsonObject();
++		response.insert(u"checked"_q, true);
++		response.insert(u"available"_q, mtpIsTrue(result));
++		response.insert(u"username"_q, state->username);
++		response.insert(
++			u"target"_q,
++			state->channel ? u"channel"_q : u"account"_q);
++		if (state->channel) {
++			response.insert(u"chat_id"_q, state->chatId);
++		}
++		state->done(Ok(response));
++	};
++	const auto fail = [=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Check username failed: "_q + failError.type()));
++	};
++	if (peer) {
++		session->api().request(MTPchannels_CheckUsername(
++			peer->asChannel()->inputChannel(),
++			MTP_string(username)
++		)).done(finish).fail(fail).send();
++	} else {
++		session->api().request(MTPaccount_CheckUsername(
++			MTP_string(username)
++		)).done(finish).fail(fail).send();
++	}
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Checking username timed out."_q));
++	});
+ }
+ 
+ void RunGetChatInviteInfoCommand(
+@@ -19516,6 +19866,12 @@ void RunLookupAndRepliesCommand(
+ 		RunGetMessageRepliesCommand(args, std::move(done));
+ 	} else if (name == u"resolve_username"_q) {
+ 		RunResolveUsernameCommand(args, std::move(done));
++	} else if (name == u"resolve_phone"_q) {
++		RunResolvePhoneCommand(args, std::move(done));
++	} else if (name == u"get_peer_settings"_q) {
++		RunGetPeerSettingsCommand(args, std::move(done));
++	} else if (name == u"check_username"_q) {
++		RunCheckUsernameCommand(args, std::move(done));
+ 	} else if (name == u"get_chat_invite_info"_q) {
+ 		RunGetChatInviteInfoCommand(args, std::move(done));
+ 	} else if (name == u"send_story_reaction"_q) {
+@@ -19533,6 +19889,9 @@ void ExecuteExtendedCommands(
+ 		Callback done) {
+ 	if (name == u"get_message_replies"_q
+ 		|| name == u"resolve_username"_q
++		|| name == u"resolve_phone"_q
++		|| name == u"get_peer_settings"_q
++		|| name == u"check_username"_q
+ 		|| name == u"get_chat_invite_info"_q
+ 		|| name == u"send_story_reaction"_q
+ 		|| name == u"get_chat_notify_settings"_q) {
+-- 
+2.54.0.windows.1
+

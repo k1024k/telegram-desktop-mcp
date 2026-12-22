@@ -1,0 +1,932 @@
+From f257f890be28bec14dec19112a17a6b8de8a59b4 Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 20:19:51 +0800
+Subject: [PATCH 22/30] Add send options, available effects and story-to-chat
+ commands
+
+---
+ Telegram/SourceFiles/api/api_common.h        |   1 +
+ Telegram/SourceFiles/api/api_sending.cpp     |  16 +
+ Telegram/SourceFiles/apiwrap.cpp             |  13 +
+ Telegram/SourceFiles/control/control_api.cpp | 704 +++++++++++++++++--
+ 4 files changed, 691 insertions(+), 43 deletions(-)
+
+diff --git a/Telegram/SourceFiles/api/api_common.h b/Telegram/SourceFiles/api/api_common.h
+index c4b622d587..eb27129f6c 100644
+--- a/Telegram/SourceFiles/api/api_common.h
++++ b/Telegram/SourceFiles/api/api_common.h
+@@ -35,6 +35,7 @@ struct SendOptions {
+ 	std::optional<bool> silent;
+ 	bool handleSupportSwitch = false;
+ 	bool invertCaption = false;
++	bool noForwards = false;
+ 	bool hideViaBot = false;
+ 	bool mediaSpoiler = false;
+ 	bool welcomeTemplate = false;
+diff --git a/Telegram/SourceFiles/api/api_sending.cpp b/Telegram/SourceFiles/api/api_sending.cpp
+index 5cc4c0d986..9d730b7727 100644
+--- a/Telegram/SourceFiles/api/api_sending.cpp
++++ b/Telegram/SourceFiles/api/api_sending.cpp
+@@ -99,6 +99,9 @@ void InnerFillMessagePostFlags(
+ 		flags |= MessageFlag::InvertMedia;
+ 		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
+ 	}
++	if (options.noForwards) {
++		sendFlags |= MTPmessages_SendMedia::Flag::f_noforwards;
++	}
+ 	if (starsPaid) {
+ 		options.starsApproved -= starsPaid;
+ 		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
+@@ -614,6 +617,9 @@ void SendMusicSelectionBatch(
+ 			if (action.options.invertCaption) {
+ 				sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
+ 			}
++			if (action.options.noForwards) {
++				sendFlags |= MTPmessages_SendMedia::Flag::f_noforwards;
++			}
+ 			if (batchStarsPaid) {
+ 				sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
+ 			}
+@@ -667,6 +673,7 @@ void SendMusicSelectionBatch(
+ 			| (action.options.invertCaption
+ 				? Flag::f_invert_media
+ 				: Flag(0))
++			| (action.options.noForwards ? Flag::f_noforwards : Flag(0))
+ 			| (batchStarsPaid ? Flag::f_allow_paid_stars : Flag(0));
+ 
+ 		auto media = QVector<MTPInputSingleMedia>();
+@@ -920,6 +927,9 @@ bool SendDice(MessageToSend &message) {
+ 		flags |= MessageFlag::InvertMedia;
+ 		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
+ 	}
++	if (action.options.noForwards) {
++		sendFlags |= MTPmessages_SendMedia::Flag::f_noforwards;
++	}
+ 	const auto starsPaid = std::min(
+ 		peer->starsPerMessageChecked(),
+ 		action.options.starsApproved);
+@@ -1054,6 +1064,12 @@ MTPmessages_SendMedia::Flags PrepareSendMedia(
+ 	if (action.options.suggest) {
+ 		sendFlags |= MTPmessages_SendMedia::Flag::f_suggested_post;
+ 	}
++	if (action.options.invertCaption) {
++		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
++	}
++	if (action.options.noForwards) {
++		sendFlags |= MTPmessages_SendMedia::Flag::f_noforwards;
++	}
+ 	if (starsPaid) {
+ 		action.options.starsApproved -= starsPaid;
+ 		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
+diff --git a/Telegram/SourceFiles/apiwrap.cpp b/Telegram/SourceFiles/apiwrap.cpp
+index cabaf757e1..09fa531d67 100644
+--- a/Telegram/SourceFiles/apiwrap.cpp
++++ b/Telegram/SourceFiles/apiwrap.cpp
+@@ -4259,6 +4259,9 @@ FullMsgId ApiWrap::forwardMessages(
+ 	if (sendAs) {
+ 		sendFlags |= SendFlag::f_send_as;
+ 	}
++	if (action.options.noForwards) {
++		sendFlags |= SendFlag::f_noforwards;
++	}
+ 	if (action.options.suggest) {
+ 		sendFlags |= SendFlag::f_suggested_post;
+ 	}
+@@ -5012,6 +5015,9 @@ void ApiWrap::sendRichMessage(
+ 	if (action.options.suggest) {
+ 		sendFlags |= Flag::f_suggested_post;
+ 	}
++	if (action.options.noForwards) {
++		sendFlags |= Flag::f_noforwards;
++	}
+ 	if (starsPaid) {
+ 		sendFlags |= Flag::f_allow_paid_stars;
+ 	}
+@@ -5252,6 +5258,10 @@ void ApiWrap::sendMessage(
+ 			sendFlags |= MTPmessages_SendMessage::Flag::f_invert_media;
+ 			mediaFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
+ 		}
++		if (action.options.noForwards) {
++			sendFlags |= MTPmessages_SendMessage::Flag::f_noforwards;
++			mediaFlags |= MTPmessages_SendMedia::Flag::f_noforwards;
++		}
+ 		if (silentPost) {
+ 			sendFlags |= MTPmessages_SendMessage::Flag::f_silent;
+ 			mediaFlags |= MTPmessages_SendMedia::Flag::f_silent;
+@@ -5842,6 +5852,7 @@ void ApiWrap::sendMediaWithRandomId(
+ 		| (options.effectId ? Flag::f_effect : Flag(0))
+ 		| (options.suggest ? Flag::f_suggested_post : Flag(0))
+ 		| (options.invertCaption ? Flag::f_invert_media : Flag(0))
++		| (options.noForwards ? Flag::f_noforwards : Flag(0))
+ 		| (starsPaid ? Flag::f_allow_paid_stars : Flag(0));
+ 
+ 	auto &histories = history->owner().histories();
+@@ -5934,6 +5945,7 @@ void ApiWrap::sendMultiPaidMedia(
+ 		| (options.effectId ? Flag::f_effect : Flag(0))
+ 		| (options.suggest ? Flag::f_suggested_post : Flag(0))
+ 		| (options.invertCaption ? Flag::f_invert_media : Flag(0))
++		| (options.noForwards ? Flag::f_noforwards : Flag(0))
+ 		| (starsPaid ? Flag::f_allow_paid_stars : Flag(0));
+ 
+ 	auto &histories = history->owner().histories();
+@@ -6102,6 +6114,7 @@ void ApiWrap::sendAlbumIfReady(not_null<SendingAlbum*> album) {
+ 			: Flag(0))
+ 		| (album->options.effectId ? Flag::f_effect : Flag(0))
+ 		| (album->options.invertCaption ? Flag::f_invert_media : Flag(0))
++		| (album->options.noForwards ? Flag::f_noforwards : Flag(0))
+ 		| (starsPaid ? Flag::f_allow_paid_stars : Flag(0));
+ 	auto &histories = history->owner().histories();
+ 	const auto peer = history->peer;
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index cb5ee1d800..d57d2eed97 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -693,6 +693,12 @@ void FinishFetch(
+ 	return true;
+ }
+ 
++[[nodiscard]] bool ParseUint64Arg(
++		const QJsonObject &args,
++		const QString &name,
++		uint64 *value,
++		QString *error);
++
+ [[nodiscard]] bool ParseSendOptions(
+ 		const QJsonObject &args,
+ 		Api::SendAction *action,
+@@ -727,6 +733,59 @@ void FinishFetch(
+ 		}
+ 		action->options.scheduled = date;
+ 	}
++	auto invertMedia = false;
++	if (!ParseBool(
++			args,
++			u"invert_media"_q,
++			false,
++			&invertMedia,
++			error)) {
++		return false;
++	}
++	if (invertMedia) {
++		action->options.invertCaption = true;
++	}
++	auto noForwards = false;
++	if (!ParseBool(
++			args,
++			u"noforwards"_q,
++			false,
++			&noForwards,
++			error)) {
++		return false;
++	}
++	if (noForwards) {
++		action->options.noForwards = true;
++	}
++	const auto sendAsValue = args.value(u"send_as"_q);
++	if (!sendAsValue.isUndefined() && !sendAsValue.isNull()) {
++		if (!sendAsValue.isString()
++			|| sendAsValue.toString().trimmed().isEmpty()) {
++			*error = u"send_as must be a non-empty string."_q;
++			return false;
++		}
++		const auto sendAsText = sendAsValue.toString().trimmed();
++		const auto session = &action->history->session();
++		const auto sendAsPeer = FindPeer(session, sendAsText);
++		if (!sendAsPeer) {
++			*error = u"Send-as chat not found in the loaded chat list: "_q
++				+ sendAsText;
++			return false;
++		}
++		if (!sendAsPeer->isUser() && !sendAsPeer->isChannel()) {
++			*error = u"send_as must be a user or channel."_q;
++			return false;
++		}
++		action->options.sendAs = sendAsPeer;
++	}
++	const auto effectValue = args.value(u"effect"_q);
++	if (!effectValue.isUndefined() && !effectValue.isNull()) {
++		auto effect = uint64(0);
++		if (!ParseUint64Arg(args, u"effect"_q, &effect, error)) {
++			return false;
++		}
++		action->options.effectId = EffectId(effect);
++	}
+ 	if (scheduled) {
+ 		*scheduled = (date > 0);
+ 	}
+@@ -20363,6 +20422,367 @@ void RunGetChannelRecommendationsCommand(
+ 	}).send();
+ }
+ 
++void RunGetAvailableEffectsCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	auto hash = 0;
++	if (!ParseInt(args, u"hash"_q, 0, 0, 0x7FFFFFFF, &hash, &error)) {
++		done(Error(error));
++		return;
++	}
++	struct EffectsState {
++		base::weak_ptr<Main::Session> session;
++		Callback done;
++		int hash = 0;
++		bool finished = false;
++	};
++	const auto state = std::make_shared<EffectsState>();
++	state->session = base::weak_ptr<Main::Session>(session);
++	state->done = std::move(done);
++	state->hash = hash;
++	QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(u"Loading available effects timed out."_q));
++	});
++	session->api().request(MTPmessages_GetAvailableEffects(
++		MTP_int(hash)
++	)).done([=](const MTPmessages_AvailableEffects &result) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		const auto strong = state->session.get();
++		if (!strong) {
++			state->done(Error(u"Session was closed."_q));
++			return;
++		}
++		auto response = QJsonObject();
++		response.insert(u"hash"_q, state->hash);
++		auto effects = QJsonArray();
++		auto count = 0;
++		result.match([&](const MTPDmessages_availableEffects &data) {
++			for (const auto &document : data.vdocuments().v) {
++				strong->data().processDocument(document);
++			}
++			for (const auto &entry : data.veffects().v) {
++				const auto &effect = entry.data();
++				auto object = QJsonObject();
++				object.insert(
++					u"id"_q,
++					QString::number(effect.vid().v));
++				object.insert(
++					u"emoticon"_q,
++					qs(effect.vemoticon()));
++				object.insert(
++					u"premium_required"_q,
++					effect.is_premium_required());
++				object.insert(
++					u"effect_sticker_id"_q,
++					QString::number(
++						effect.veffect_sticker_id().v));
++				const auto iconId =
++					effect.vstatic_icon_id().value_or_empty();
++				if (iconId) {
++					object.insert(
++						u"static_icon_id"_q,
++						QString::number(iconId));
++				}
++				const auto animationId =
++					effect.veffect_animation_id().value_or_empty();
++				if (animationId) {
++					object.insert(
++						u"effect_animation_id"_q,
++						QString::number(animationId));
++				}
++				effects.append(object);
++			}
++			response.insert(u"hash"_q, int(data.vhash().v));
++			count = int(data.veffects().v.size());
++		}, [&](const MTPDmessages_availableEffectsNotModified &) {
++			response.insert(u"not_modified"_q, true);
++		});
++		response.insert(u"effects"_q, effects);
++		response.insert(u"count"_q, count);
++		state->done(Ok(response));
++	}).fail([=](const MTP::Error &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->done(Error(
++			u"Get available effects failed: "_q
++				+ failError.type()));
++	}).send();
++}
++
++void RunSendStoryToChatCommand(
++		const QJsonObject &args,
++		Callback done) {
++	auto error = QString();
++	const auto session = LookupSession(args, &error);
++	if (!session) {
++		done(Error(error));
++		return;
++	}
++	const auto chatValue = args.value(u"chat"_q);
++	if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++		done(Error(u"chat is required and must be a non-empty string."_q));
++		return;
++	}
++	const auto storyChatValue = args.value(u"story_chat"_q);
++	if (!storyChatValue.isString()
++		|| storyChatValue.toString().trimmed().isEmpty()) {
++		done(Error(
++			u"story_chat is required and must be a non-empty string."_q));
++		return;
++	}
++	auto storyId = 0;
++	if (!ParseInt(
++			args,
++			u"story_id"_q,
++			0,
++			1,
++			0x7FFFFFFF,
++			&storyId,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto replyToId = 0;
++	if (!ParseInt(
++			args,
++			u"reply_to_id"_q,
++			0,
++			0,
++			0x7FFFFFFF,
++			&replyToId,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	const auto peer = FindPeer(session, chatValue.toString());
++	if (!peer) {
++		done(Error(
++			u"Chat not found in the loaded chat list: "_q
++			+ chatValue.toString()));
++		return;
++	}
++	const auto storyPeer = FindPeer(session, storyChatValue.toString());
++	if (!storyPeer) {
++		done(Error(
++			u"Story chat not found in the loaded chat list: "_q
++			+ storyChatValue.toString()));
++		return;
++	}
++	auto caption = QString();
++	const auto captionValue = args.value(u"caption"_q);
++	if (!captionValue.isUndefined() && !captionValue.isNull()) {
++		if (!captionValue.isString()) {
++			done(Error(u"caption must be a string."_q));
++			return;
++		}
++		caption = captionValue.toString();
++	}
++	if (caption.size() > kMaxMessageText) {
++		done(Error(
++			u"caption is too long (maximum is "_q
++			+ QString::number(kMaxMessageText)
++			+ u" characters)."_q));
++		return;
++	}
++	auto tags = TextWithTags::Tags();
++	if (!ParseMessageTags(args, caption, &tags, &error)) {
++		done(Error(error));
++		return;
++	}
++	const auto history = session->data().history(peer);
++	auto action = Api::SendAction(history);
++	if (replyToId > 0) {
++		action.replyTo = FullReplyTo{
++			.messageId = FullMsgId(peer->id, MsgId(replyToId)),
++		};
++	}
++	auto scheduled = false;
++	auto scheduleDate = 0;
++	if (!ParseSendOptions(
++			args,
++			&action,
++			&scheduled,
++			&scheduleDate,
++			&error)) {
++		done(Error(error));
++		return;
++	}
++	auto left = TextWithEntities{
++		caption,
++		TextUtilities::ConvertTextTagsToEntities(tags),
++	};
++	const auto prepareFlags = Ui::ItemTextOptions(
++		history,
++		session->user()).flags;
++	TextUtilities::PrepareForSending(left, prepareFlags);
++	TextUtilities::Trim(left);
++	const auto sentEntities = Api::EntitiesToMTP(
++		session,
++		left.entities,
++		Api::ConvertOption::SkipLocal);
++	struct StoryToChatState {
++		QString chatId;
++		QString storyChatId;
++		int storyId = 0;
++		bool scheduled = false;
++		int scheduleDate = 0;
++		std::shared_ptr<SendRecord> record;
++		Callback done;
++		bool finished = false;
++		rpl::lifetime lifetime;
++	};
++	const auto state = std::make_shared<StoryToChatState>();
++	state->chatId = QString::number(peer->id.value);
++	state->storyChatId = QString::number(storyPeer->id.value);
++	state->storyId = storyId;
++	state->scheduled = scheduled;
++	state->scheduleDate = scheduleDate;
++	state->record = SendTracker::Instance().create(
++		session,
++		peer->id,
++		u"story"_q,
++		scheduled,
++		scheduleDate);
++	state->done = std::move(done);
++	const auto finish = [=](const QString &failError) {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		if (failError.isEmpty()) {
++			SendTracker::Instance().markConfirmed(state->record);
++			SendTracker::Instance().refresh(state->record);
++			auto result = QJsonObject();
++			result.insert(u"chat_id"_q, state->chatId);
++			result.insert(u"sent"_q, true);
++			result.insert(u"kind"_q, u"story"_q);
++			result.insert(u"story_chat_id"_q, state->storyChatId);
++			result.insert(u"story_id"_q, state->storyId);
++			if (state->record) {
++				result.insert(u"send_id"_q, state->record->id);
++				if (state->record->itemId) {
++					result.insert(
++						u"message_id"_q,
++						double(state->record->itemId.msg.bare));
++				}
++			}
++			if (state->scheduled) {
++				result.insert(u"scheduled"_q, true);
++				result.insert(
++					u"schedule_date"_q,
++					state->scheduleDate);
++			}
++			state->done(Ok(result));
++		} else {
++			SendTracker::Instance().markFailed(
++				state->record,
++				failError);
++			state->done(Error(u"Send failed: "_q + failError));
++		}
++	};
++	if (!scheduled) {
++		const auto record = state->record;
++		session->data().newItemAdded()
++			| rpl::filter([=](not_null<HistoryItem*> item) {
++				return !record->itemId
++					&& item->isLocal()
++					&& item->history()->peer->id == peer->id;
++			})
++			| rpl::on_next([=](not_null<HistoryItem*> item) {
++				SendTracker::Instance().setItem(
++					record,
++					item->fullId());
++			}, state->lifetime);
++	}
++	auto starsPaid = 0;
++	auto sendFlags = Api::PrepareSendMedia(
++		not_null<Main::Session*>(session),
++		action,
++		starsPaid);
++	if (!sentEntities.v.isEmpty()) {
++		sendFlags |= MTPmessages_SendMedia::Flag::f_entities;
++	}
++	const auto randomId = base::RandomValue<uint64>();
++	session->data().histories().sendPreparedMessage(
++		action.history,
++		action.replyTo,
++		randomId,
++		Data::Histories::PrepareMessage<MTPmessages_SendMedia>(
++			MTP_flags(sendFlags),
++			peer->input(),
++			Data::Histories::ReplyToPlaceholder(),
++			MTP_inputMediaStory(
++				storyPeer->input(),
++				MTP_int(storyId)),
++			MTP_string(left.text),
++			MTP_long(randomId),
++			MTPReplyMarkup(),
++			sentEntities,
++			MTP_int(action.options.scheduled),
++			MTP_int(action.options.scheduleRepeatPeriod),
++			(action.options.sendAs
++				? action.options.sendAs->input()
++				: MTP_inputPeerEmpty()),
++			Data::ShortcutIdToMTP(
++				not_null<Main::Session*>(session),
++				action.options.shortcutId),
++			MTP_long(action.options.effectId),
++			MTP_long(starsPaid),
++			Api::SuggestToMTP(action.options.suggest)),
++		[=](const MTPUpdates &, const MTP::Response &) {
++			finish(QString());
++		},
++		[=](const MTP::Error &failError, const MTP::Response &) {
++			finish(failError.type());
++		});
++	QTimer::singleShot(kSendTimeoutMs, &Core::App(), [=] {
++		if (state->finished) {
++			return;
++		}
++		state->finished = true;
++		state->lifetime.destroy();
++		SendTracker::Instance().markQueued(state->record);
++		SendTracker::Instance().refresh(state->record);
++		auto result = QJsonObject();
++		result.insert(u"chat_id"_q, state->chatId);
++		result.insert(u"sent"_q, false);
++		result.insert(u"queued"_q, true);
++		result.insert(u"confirmed"_q, false);
++		result.insert(u"kind"_q, u"story"_q);
++		result.insert(u"story_chat_id"_q, state->storyChatId);
++		result.insert(u"story_id"_q, state->storyId);
++		if (state->record) {
++			result.insert(u"send_id"_q, state->record->id);
++			if (state->record->itemId) {
++				result.insert(
++					u"message_id"_q,
++					double(state->record->itemId.msg.bare));
++			}
++		}
++		if (state->scheduled) {
++			result.insert(u"scheduled"_q, true);
++			result.insert(u"schedule_date"_q, state->scheduleDate);
++		}
++		state->done(Ok(result));
++	});
++}
++
+ void RunLookupAndRepliesCommand(
+ 		const QString &name,
+ 		const QJsonObject &args,
+@@ -20389,6 +20809,10 @@ void RunLookupAndRepliesCommand(
+ 		RunGetBotInfoCommand(args, std::move(done));
+ 	} else if (name == u"get_channel_recommendations"_q) {
+ 		RunGetChannelRecommendationsCommand(args, std::move(done));
++	} else if (name == u"get_available_effects"_q) {
++		RunGetAvailableEffectsCommand(args, std::move(done));
++	} else if (name == u"send_story_to_chat"_q) {
++		RunSendStoryToChatCommand(args, std::move(done));
+ 	}
+ }
+ 
+@@ -20408,7 +20832,9 @@ void ExecuteExtendedCommands(
+ 		|| name == u"get_chat_notify_settings"_q
+ 		|| name == u"get_web_page_preview"_q
+ 		|| name == u"get_bot_info"_q
+-		|| name == u"get_channel_recommendations"_q) {
++		|| name == u"get_channel_recommendations"_q
++		|| name == u"get_available_effects"_q
++		|| name == u"send_story_to_chat"_q) {
+ 		RunLookupAndRepliesCommand(name, args, std::move(done));
+ 		return;
+ 	}
+@@ -35713,6 +36139,60 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 			done(Error(error));
+ 			return;
+ 		}
++		auto forceLargeMedia = false;
++		auto forceSmallMedia = false;
++		if (!ParseBool(
++				args,
++				u"force_large_media"_q,
++				false,
++				&forceLargeMedia,
++				&error)
++			|| !ParseBool(
++				args,
++				u"force_small_media"_q,
++				false,
++				&forceSmallMedia,
++				&error)) {
++			done(Error(error));
++			return;
++		}
++		auto webpageOptional = true;
++		auto optionalRaw = args.value(u"webpage_optional"_q);
++		if (optionalRaw.isUndefined() || optionalRaw.isNull()) {
++			optionalRaw = args.value(u"optional"_q);
++		}
++		if (!optionalRaw.isUndefined() && !optionalRaw.isNull()) {
++			if (!optionalRaw.isBool()) {
++				done(Error(
++					u"webpage_optional must be a boolean."_q));
++				return;
++			}
++			webpageOptional = optionalRaw.toBool();
++		}
++		auto webpageUrl = QString();
++		const auto webpageUrlValue = args.value(u"webpage_url"_q);
++		if (!webpageUrlValue.isUndefined() && !webpageUrlValue.isNull()) {
++			if (!webpageUrlValue.isString()) {
++				done(Error(u"webpage_url must be a string."_q));
++				return;
++			}
++			webpageUrl = webpageUrlValue.toString().trimmed();
++		}
++		if (forceLargeMedia && forceSmallMedia) {
++			done(Error(
++				u"Provide only one of force_large_media or "
++				u"force_small_media."_q));
++			return;
++		}
++		const auto forcingPreview = forceLargeMedia || forceSmallMedia;
++		if ((forcingPreview || !webpageUrl.isEmpty())
++			&& (disablePreview || !previewEnabled)) {
++			done(Error(
++				u"disable_web_page_preview/web_page_preview=false cannot "
++				u"be combined with force_large_media, force_small_media "
++				u"or webpage_url."_q));
++			return;
++		}
+ 		if (!Data::CanSendTexts(peer)) {
+ 			done(Error(u"You cannot send messages to this chat."_q));
+ 			return;
+@@ -35815,10 +36295,50 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 		TextUtilities::PrepareForSending(left, prepareFlags);
+ 		TextUtilities::Trim(left);
+ 		if (left.text.isEmpty()) {
++			state->finished = true;
++			state->lifetime.destroy();
+ 			state->done(Error(
+ 				u"text is empty after preparing for sending."_q));
+ 			return;
+ 		}
++		if (forcingPreview && webpageUrl.isEmpty()) {
++			const auto source = left.text;
++			auto best = -1;
++			for (const auto &prefix : { u"https://"_q, u"http://"_q }) {
++				const auto pos = source.indexOf(
++					prefix,
++					0,
++					Qt::CaseInsensitive);
++				if (pos >= 0 && (best < 0 || pos < best)) {
++					best = pos;
++				}
++			}
++			if (best >= 0) {
++				auto end = best;
++				while (end < source.size()) {
++					const auto c = source.at(end);
++					if (c.isSpace()
++						|| c == ')'
++						|| c == ']'
++						|| c == '>'
++						|| c == '"'
++						|| c == '\'') {
++						break;
++					}
++					++end;
++				}
++				webpageUrl = source.mid(best, end - best);
++			}
++		}
++		if (forcingPreview && webpageUrl.isEmpty()) {
++			state->finished = true;
++			state->lifetime.destroy();
++			state->done(Error(
++				u"webpage_url is required when force_large_media or "
++				u"force_small_media is set and the text has no "
++				u"http(s) link."_q));
++			return;
++		}
+ 		const auto silentPost = ShouldSendSilent(peer, action.options);
+ 		auto sendFlags = MTPmessages_SendMessage::Flags(0);
+ 		if (action.replyTo) {
+@@ -35864,54 +36384,148 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 		if (action.options.suggest) {
+ 			sendFlags |= MTPmessages_SendMessage::Flag::f_suggested_post;
+ 		}
++		if (action.options.sendAs) {
++			sendFlags |= MTPmessages_SendMessage::Flag::f_send_as;
++		}
++		if (action.options.invertCaption) {
++			sendFlags |= MTPmessages_SendMessage::Flag::f_invert_media;
++		}
++		if (action.options.noForwards) {
++			sendFlags |= MTPmessages_SendMessage::Flag::f_noforwards;
++		}
+ 		const auto starsPaid = std::min(
+ 			peer->starsPerMessageChecked(),
+ 			action.options.starsApproved);
+ 		if (starsPaid) {
+ 			sendFlags |= MTPmessages_SendMessage::Flag::f_allow_paid_stars;
+ 		}
++		const auto useWebPageMedia = !webpageUrl.isEmpty();
+ 		session->api().sendAction(action);
+ 		const auto randomId = base::RandomValue<uint64>();
+-		session->data().histories().sendPreparedMessage(
+-			history,
+-			action.replyTo,
+-			randomId,
+-			Data::Histories::PrepareMessage<MTPmessages_SendMessage>(
+-				MTP_flags(sendFlags),
+-				peer->input(),
+-				Data::Histories::ReplyToPlaceholder(),
+-				MTP_string(left.text),
+-				MTP_long(randomId),
+-				MTPReplyMarkup(),
+-				sentEntities,
+-				MTP_int(action.options.scheduled),
+-				MTP_int(action.options.scheduleRepeatPeriod),
+-				MTP_inputPeerEmpty(),
+-				Data::ShortcutIdToMTP(
+-					not_null<Main::Session*>(session),
+-					action.options.shortcutId),
+-				MTP_long(action.options.effectId),
+-				MTP_long(starsPaid),
+-				Api::SuggestToMTP(action.options.suggest),
+-				MTPInputRichMessage()),
+-			[=](const MTPUpdates &, const MTP::Response &response) {
+-				if (clearCloudDraft) {
+-					history->finishSavingCloudDraft(
+-						topicRootId,
+-						monoforumPeerId,
+-						Api::UnixtimeFromMsgId(response.outerMsgId));
+-				}
+-				finish(true, false, QString());
+-			},
+-			[=](const MTP::Error &failError, const MTP::Response &response) {
+-				if (clearCloudDraft) {
+-					history->finishSavingCloudDraft(
+-						topicRootId,
+-						monoforumPeerId,
+-						Api::UnixtimeFromMsgId(response.outerMsgId));
+-				}
+-				finish(false, false, failError.type());
+-			});
++		const auto sendAsInput = action.options.sendAs
++			? action.options.sendAs->input()
++			: MTP_inputPeerEmpty();
++		const auto onSent = [=](
++				const MTPUpdates &,
++				const MTP::Response &response) {
++			if (clearCloudDraft) {
++				history->finishSavingCloudDraft(
++					topicRootId,
++					monoforumPeerId,
++					Api::UnixtimeFromMsgId(response.outerMsgId));
++			}
++			finish(true, false, QString());
++		};
++		const auto onFail = [=](
++				const MTP::Error &failError,
++				const MTP::Response &response) {
++			if (clearCloudDraft) {
++				history->finishSavingCloudDraft(
++					topicRootId,
++					monoforumPeerId,
++					Api::UnixtimeFromMsgId(response.outerMsgId));
++			}
++			finish(false, false, failError.type());
++		};
++		if (useWebPageMedia) {
++			using PageFlag = MTPDinputMediaWebPage::Flag;
++			auto pageFlags = PageFlag()
++				| (webpageOptional ? PageFlag::f_optional : PageFlag())
++				| (forceLargeMedia ? PageFlag::f_force_large_media : PageFlag())
++				| (forceSmallMedia ? PageFlag::f_force_small_media : PageFlag());
++			using MediaFlag = MTPmessages_SendMedia::Flag;
++			auto mediaFlags = MTPmessages_SendMedia::Flags(0);
++			if (action.replyTo) {
++				mediaFlags |= MediaFlag::f_reply_to;
++			}
++			if (silentPost) {
++				mediaFlags |= MediaFlag::f_silent;
++			}
++			if (clearCloudDraft) {
++				mediaFlags |= MediaFlag::f_clear_draft;
++			}
++			if (!sentEntities.v.isEmpty()) {
++				mediaFlags |= MediaFlag::f_entities;
++			}
++			if (action.options.scheduled) {
++				mediaFlags |= MediaFlag::f_schedule_date;
++				if (action.options.scheduleRepeatPeriod) {
++					mediaFlags |= MediaFlag::f_schedule_repeat_period;
++				}
++			}
++			if (action.options.shortcutId) {
++				mediaFlags |= MediaFlag::f_quick_reply_shortcut;
++			}
++			if (action.options.effectId) {
++				mediaFlags |= MediaFlag::f_effect;
++			}
++			if (action.options.suggest) {
++				mediaFlags |= MediaFlag::f_suggested_post;
++			}
++			if (action.options.sendAs) {
++				mediaFlags |= MediaFlag::f_send_as;
++			}
++			if (action.options.invertCaption) {
++				mediaFlags |= MediaFlag::f_invert_media;
++			}
++			if (action.options.noForwards) {
++				mediaFlags |= MediaFlag::f_noforwards;
++			}
++			if (starsPaid) {
++				mediaFlags |= MediaFlag::f_allow_paid_stars;
++			}
++			session->data().histories().sendPreparedMessage(
++				history,
++				action.replyTo,
++				randomId,
++				Data::Histories::PrepareMessage<MTPmessages_SendMedia>(
++					MTP_flags(mediaFlags),
++					peer->input(),
++					Data::Histories::ReplyToPlaceholder(),
++					MTP_inputMediaWebPage(
++						MTP_flags(pageFlags),
++						MTP_string(webpageUrl)),
++					MTP_string(left.text),
++					MTP_long(randomId),
++					MTPReplyMarkup(),
++					sentEntities,
++					MTP_int(action.options.scheduled),
++					MTP_int(action.options.scheduleRepeatPeriod),
++					sendAsInput,
++					Data::ShortcutIdToMTP(
++						not_null<Main::Session*>(session),
++						action.options.shortcutId),
++					MTP_long(action.options.effectId),
++					MTP_long(starsPaid),
++					Api::SuggestToMTP(action.options.suggest)),
++				onSent,
++				onFail);
++		} else {
++			session->data().histories().sendPreparedMessage(
++				history,
++				action.replyTo,
++				randomId,
++				Data::Histories::PrepareMessage<MTPmessages_SendMessage>(
++					MTP_flags(sendFlags),
++					peer->input(),
++					Data::Histories::ReplyToPlaceholder(),
++					MTP_string(left.text),
++					MTP_long(randomId),
++					MTPReplyMarkup(),
++					sentEntities,
++					MTP_int(action.options.scheduled),
++					MTP_int(action.options.scheduleRepeatPeriod),
++					sendAsInput,
++					Data::ShortcutIdToMTP(
++						not_null<Main::Session*>(session),
++						action.options.shortcutId),
++					MTP_long(action.options.effectId),
++					MTP_long(starsPaid),
++					Api::SuggestToMTP(action.options.suggest),
++					MTPInputRichMessage()),
++				onSent,
++				onFail);
++		}
+ 		QTimer::singleShot(kSendTimeoutMs, &Core::App(), [=] {
+ 			finish(false, true, QString());
+ 		});
+@@ -36118,7 +36732,9 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 				MTP_vector<MTPMessageEntity>(),
+ 				MTP_int(action.options.scheduled),
+ 				MTP_int(action.options.scheduleRepeatPeriod),
+-				MTP_inputPeerEmpty(),
++				(action.options.sendAs
++					? action.options.sendAs->input()
++					: MTP_inputPeerEmpty()),
+ 				Data::ShortcutIdToMTP(
+ 					not_null<Main::Session*>(session),
+ 					action.options.shortcutId),
+@@ -36404,7 +37020,9 @@ void Execute(const QString &name, const QJsonObject &args, Callback done) {
+ 				MTP_vector<MTPMessageEntity>(),
+ 				MTP_int(action.options.scheduled),
+ 				MTP_int(action.options.scheduleRepeatPeriod),
+-				MTP_inputPeerEmpty(),
++				(action.options.sendAs
++					? action.options.sendAs->input()
++					: MTP_inputPeerEmpty()),
+ 				Data::ShortcutIdToMTP(
+ 					not_null<Main::Session*>(session),
+ 					action.options.shortcutId),
+-- 
+2.54.0.windows.1
+

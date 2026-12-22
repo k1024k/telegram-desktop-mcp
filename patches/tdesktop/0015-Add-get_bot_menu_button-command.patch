@@ -1,0 +1,274 @@
+From 0b201c6ed113ef2ff573ef600e2026bb627720da Mon Sep 17 00:00:00 2001
+From: Pupuppp <kkkoneg@163.com>
+Date: Tue, 22 Dec 2026 08:08:03 +0800
+Subject: [PATCH 15/30] Add get_bot_menu_button command
+
+- bots.getBotMenuButton with fallback to users.getFullUser bot_info for regular accounts
+- returns menu button type/text/url and bot commands
+---
+ Telegram/SourceFiles/control/control_api.cpp | 242 +++++++++++++++++++
+ 1 file changed, 242 insertions(+)
+
+diff --git a/Telegram/SourceFiles/control/control_api.cpp b/Telegram/SourceFiles/control/control_api.cpp
+index ba5fb0b106..21e3557a3e 100644
+--- a/Telegram/SourceFiles/control/control_api.cpp
++++ b/Telegram/SourceFiles/control/control_api.cpp
+@@ -17163,6 +17163,247 @@ void RunDiscussionAndMiscCommand(
+ 			state->finished = true;
+ 			state->done(Error(u"Toggling todo item timed out."_q));
+ 		});
++	} else if (name == u"get_bot_menu_button"_q) {
++		auto error = QString();
++		const auto session = LookupSession(args, &error);
++		if (!session) {
++			done(Error(error));
++			return;
++		}
++		const auto chatValue = args.value(u"chat"_q);
++		if (!chatValue.isString() || chatValue.toString().trimmed().isEmpty()) {
++			done(Error(u"chat is required and must be a non-empty string."_q));
++			return;
++		}
++		const auto peer = FindPeer(session, chatValue.toString());
++		if (!peer) {
++			done(Error(
++				u"Chat not found in the loaded chat list: "_q
++				+ chatValue.toString()));
++			return;
++		}
++		const auto user = peer->asUser();
++		if (!user || !user->isBot()) {
++			done(Error(
++				u"Chat is not a bot: "_q + chatValue.toString()));
++			return;
++		}
++		struct BotMenuButtonState {
++			base::weak_ptr<Main::Session> session;
++			Callback done;
++			UserId userId = 0;
++			QString chatId;
++			QString title;
++			QString username;
++			QString type;
++			QString text;
++			QString url;
++			bool finished = false;
++		};
++		const auto state = std::make_shared<BotMenuButtonState>();
++		state->session = base::weak_ptr<Main::Session>(session);
++		state->done = std::move(done);
++		state->userId = peerToUser(user->id);
++		state->chatId = QString::number(user->id.value);
++		state->title = user->name();
++		state->username = user->username();
++		const auto finishError = [=](const QString &message) {
++			if (state->finished) {
++				return;
++			}
++			state->finished = true;
++			state->done(Error(message));
++		};
++		const auto finishOk = [=](const QString &refreshError) {
++			if (state->finished) {
++				return;
++			}
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			const auto userNow = strong->data().userLoaded(state->userId);
++			auto commands = QJsonArray();
++			if (userNow && userNow->botInfo) {
++				for (const auto &entry : userNow->botInfo->commands) {
++					auto object = QJsonObject();
++					object.insert(u"command"_q, entry.command);
++					object.insert(u"description"_q, entry.description);
++					if (entry.ephemeral) {
++						object.insert(u"ephemeral"_q, true);
++					}
++					commands.append(object);
++				}
++			}
++			auto response = QJsonObject();
++			response.insert(u"chat_id"_q, state->chatId);
++			response.insert(u"title"_q, state->title);
++			response.insert(u"username"_q, state->username);
++			response.insert(u"type"_q, state->type);
++			response.insert(u"text"_q, state->text);
++			response.insert(u"url"_q, state->url);
++			response.insert(u"commands"_q, commands);
++			response.insert(u"count"_q, int(commands.size()));
++			if (!refreshError.isEmpty()) {
++				response.insert(u"refresh_error"_q, refreshError);
++			}
++			state->finished = true;
++			state->done(Ok(response));
++		};
++		const auto parseMenuButton = [=](const MTPBotMenuButton &result) {
++			auto type = QString();
++			auto text = QString();
++			auto url = QString();
++			result.match([&](const MTPDbotMenuButtonDefault &) {
++				type = u"default"_q;
++			}, [&](const MTPDbotMenuButtonCommands &) {
++				type = u"commands"_q;
++			}, [&](const MTPDbotMenuButton &data) {
++				text = qs(data.vtext());
++				url = qs(data.vurl());
++				if (!url.isEmpty()) {
++					type = u"web_app"_q;
++				} else if (!text.isEmpty()) {
++					type = u"commands"_q;
++				} else {
++					type = u"default"_q;
++				}
++			});
++			state->type = type;
++			state->text = text;
++			state->url = url;
++		};
++		const auto parseLocalMenuButton = [=](UserData *userNow) {
++			auto text = QString();
++			auto url = QString();
++			if (userNow && userNow->botInfo) {
++				text = userNow->botInfo->botMenuButtonText;
++				url = userNow->botInfo->botMenuButtonUrl;
++			}
++			state->text = text;
++			state->url = url;
++			state->type = !url.isEmpty()
++				? u"web_app"_q
++				: (!text.isEmpty() ? u"commands"_q : u"default"_q);
++		};
++		const auto refreshBotInfo = [=](bool forMenuButton) {
++			const auto strong = state->session.get();
++			if (!strong) {
++				finishError(u"Session was closed."_q);
++				return;
++			}
++			const auto userNow = strong->data().userLoaded(state->userId);
++			if (!userNow) {
++				finishError(u"Bot user is no longer available."_q);
++				return;
++			}
++			strong->api().request(MTPusers_GetFullUser(
++				userNow->inputUser()
++			)).done([=](const MTPusers_UserFull &result) {
++				if (state->finished) {
++					return;
++				}
++				const auto strongNow = state->session.get();
++				if (!strongNow) {
++					finishOk(QString());
++					return;
++				}
++				const auto userAfter =
++					strongNow->data().userLoaded(state->userId);
++				if (!userAfter) {
++					if (forMenuButton) {
++						parseLocalMenuButton(nullptr);
++					}
++					finishOk(
++						u"Failed to load bot info: bot user not found "
++						u"after refresh."_q);
++					return;
++				}
++				const auto &full = result.data();
++				strongNow->data().processUsers(full.vusers());
++				strongNow->data().processChats(full.vchats());
++				const auto info =
++					full.vfull_user().data().vbot_info();
++				if (info) {
++					if (forMenuButton) {
++						if (const auto menu =
++								(*info).data().vmenu_button()) {
++							parseMenuButton(*menu);
++						} else {
++							state->type = u"default"_q;
++							state->text = QString();
++							state->url = QString();
++						}
++					}
++					userAfter->setBotInfo(*info);
++				} else if (forMenuButton) {
++					parseLocalMenuButton(userAfter);
++				}
++				finishOk(QString());
++			}).fail([=](const MTP::Error &failError) {
++				if (state->finished) {
++					return;
++				}
++				if (forMenuButton) {
++					if (const auto strongNow = state->session.get()) {
++						parseLocalMenuButton(
++							strongNow->data().userLoaded(state->userId));
++					} else {
++						parseLocalMenuButton(nullptr);
++					}
++				}
++				finishOk(
++					u"Failed to load bot info: "_q
++					+ failError.type());
++			}).send();
++		};
++		QTimer::singleShot(kRequestTimeoutMs, &Core::App(), [=] {
++			finishError(u"Loading bot menu button timed out."_q);
++		});
++		session->api().request(MTPbots_GetBotMenuButton(
++			user->inputUser()
++		)).done([=](const MTPBotMenuButton &result) {
++			if (state->finished) {
++				return;
++			}
++			parseMenuButton(result);
++			if (const auto strong = state->session.get()) {
++				if (const auto userNow =
++						strong->data().userLoaded(state->userId)) {
++					if (userNow->botInfo) {
++						Data::ApplyBotMenuButton(
++							userNow->botInfo.get(),
++							&result);
++					}
++				}
++			}
++			const auto strong = state->session.get();
++			const auto userNow = strong
++				? strong->data().userLoaded(state->userId)
++				: nullptr;
++			const auto needRefresh = !userNow
++				|| !userNow->botInfo
++				|| !userNow->botInfo->inited
++				|| userNow->botInfo->commands.empty();
++			if (needRefresh) {
++				refreshBotInfo(false);
++			} else {
++				finishOk(QString());
++			}
++		}).fail([=](const MTP::Error &failError) {
++			if (state->finished) {
++				return;
++			}
++			const auto type = failError.type();
++			if (type == u"USER_BOT_REQUIRED"_q
++				|| type == u"BOT_METHOD_INVALID"_q) {
++				refreshBotInfo(true);
++				return;
++			}
++			finishError(
++				u"Get bot menu button failed: "_q + type);
++		}).send();
+ 	} else if (name == u"click_bot_button"_q) {
+ 		auto error = QString();
+ 		const auto session = LookupSession(args, &error);
+@@ -17594,6 +17835,7 @@ void ExecuteExtendedCommands(
+ 		|| name == u"mark_chat_unread"_q
+ 		|| name == u"retract_vote"_q
+ 		|| name == u"toggle_todo_item"_q
++		|| name == u"get_bot_menu_button"_q
+ 		|| name == u"click_bot_button"_q
+ 		|| name == u"logout_account"_q
+ 		|| name == u"delete_account"_q) {
+-- 
+2.54.0.windows.1
+
