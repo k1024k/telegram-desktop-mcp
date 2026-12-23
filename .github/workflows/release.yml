@@ -1,0 +1,283 @@
+name: release-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (default: v<AppVersionStr> from tdesktop version.h; must match version.h)"
+        required: false
+        default: ""
+      publish:
+        description: "Create/update the GitHub release with the built zip"
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    name: Windows x64 Release build
+    runs-on: windows-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+    env:
+      # Upstream tdesktop commit the fork patch series is based on (Version 7.5.4).
+      TDESKTOP_BASE: be80088b699f1e9e3f1a1c1f9cc7302d97978441
+      TDESKTOP_SDK: "10.0.26100.0"
+      TDESKTOP_TOOLSET: "14.44"
+      PREPARE_PATH: Telegram/build/prepare/prepare.py
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Checkout repository (patches)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          # The _Instances registry is how vswhere finds Visual Studio.
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare build directories
+        run: |
+          mkdir "%USERPROFILE%\TBuild\Libraries"
+          mklink /d "%GITHUB_WORKSPACE%\TBuild" "%USERPROFILE%\TBuild"
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Checkout upstream tdesktop
+        uses: actions/checkout@v4
+        with:
+          repository: telegramdesktop/tdesktop
+          ref: ${{ env.TDESKTOP_BASE }}
+          path: ${{ env.TBUILD }}\tdesktop
+          submodules: recursive
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply fork patches
+        shell: bash
+        run: |
+          cd "$TBUILD/tdesktop"
+          git config user.email "release-ci@localhost"
+          git config user.name "Release CI"
+          git am -3 "$GITHUB_WORKSPACE"/patches/tdesktop/*.patch
+          # Patch 0001 updates the cmake submodule pointer; sync submodules to it.
+          git submodule update --init --recursive
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          VERSION_H="$TBUILD/tdesktop/Telegram/SourceFiles/core/version.h"
+          APP_VERSION="$(sed -n 's/.*AppVersionStr[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$VERSION_H" | head -1)"
+          if [ -z "$APP_VERSION" ]; then
+            echo "::error::Could not read AppVersionStr from version.h"
+            exit 1
+          fi
+          TAG="$INPUT_TAG"
+          PUBLISH="$INPUT_PUBLISH"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+            PUBLISH="true"
+          fi
+          if [ -z "$TAG" ]; then
+            TAG="v${APP_VERSION}"
+          fi
+          if [ "$TAG" != "v${APP_VERSION}" ]; then
+            echo "::error::Tag '${TAG}' does not match version.h AppVersionStr '${APP_VERSION}'"
+            exit 1
+          fi
+          if [ "$PUBLISH" != "true" ]; then
+            PUBLISH="false"
+          fi
+          {
+            echo "version=${APP_VERSION}"
+            echo "tag=${TAG}"
+            echo "asset=telegram-desktop-mcp-${APP_VERSION}-win64.zip"
+            echo "publish=${PUBLISH}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Version: ${APP_VERSION}, tag: ${TAG}, publish: ${PUBLISH}"
+
+      - name: Compute dependency cache key
+        id: deps
+        shell: bash
+        run: |
+          {
+            sha256sum "$TBUILD/tdesktop/$PREPARE_PATH" | awk '{ print $1 }'
+            echo "$TDESKTOP_SDK"
+            echo "$TDESKTOP_TOOLSET"
+            echo "$TDESKTOP_BASE"
+          } > deps_key.txt
+          KEY="$(sha256sum deps_key.txt | awk '{ print $1 }')"
+          echo "key=${KEY}" >> "$GITHUB_OUTPUT"
+          echo "Dependency cache key: ${KEY}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Set up MSVC
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: x64
+          sdk: ${{ env.TDESKTOP_SDK }}
+          toolset: ${{ env.TDESKTOP_TOOLSET }}
+
+      - name: NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Restore ThirdParty cache
+        id: cache-third-party
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.os }}-${{ runner.arch }}-third-party-${{ steps.deps.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-third-party-
+
+      - name: Restore Libraries cache
+        id: cache-libs
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ runner.os }}-${{ runner.arch }}-libs-${{ steps.deps.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-libs-
+
+      - name: Prepare libraries
+        id: prepare
+        run: |
+          set CARGO_INCREMENTAL=0
+          call "%TBUILD%\tdesktop\Telegram\build\prepare\win.bat" skip-release silent
+          if errorlevel 1 exit /b 1
+
+      - name: Free up some disk space
+        shell: bash
+        run: bash "$TBUILD/tdesktop/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+
+      - name: Save ThirdParty cache
+        if: always() && steps.prepare.outcome == 'success' && steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: ${{ runner.os }}-${{ runner.arch }}-third-party-${{ steps.deps.outputs.key }}
+
+      - name: Save Libraries cache
+        if: always() && steps.prepare.outcome == 'success' && steps.cache-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LibrariesPath }}
+          key: ${{ runner.os }}-${{ runner.arch }}-libs-${{ steps.deps.outputs.key }}
+
+      - name: Configure and build Telegram (Release)
+        run: |
+          cd /d "%TBUILD%\tdesktop\Telegram"
+          call configure.bat -G "Ninja Multi-Config" ^
+            -D TDESKTOP_API_ID=2040 ^
+            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON
+          if errorlevel 1 exit /b 1
+          cmake --build "%TBUILD%\tdesktop\out" --config Release --target Telegram --parallel
+          if errorlevel 1 exit /b 1
+
+      - name: Package release zip
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSET: ${{ steps.version.outputs.asset }}
+        run: |
+          OUT="$TBUILD/tdesktop/out/Release"
+          ZIP="$GITHUB_WORKSPACE/$ASSET"
+          python - "$OUT" "$ZIP" <<'PY'
+          import os, sys, zipfile
+
+          src, dst = sys.argv[1], sys.argv[2]
+          files = [
+              ("Telegram.exe", "Telegram.exe"),
+              ("modules/x64/TelegramWidgetHelper.exe", "modules/x64/TelegramWidgetHelper.exe"),
+              ("modules/x64/d3d/d3dcompiler_47.dll", "modules/x64/d3d/d3dcompiler_47.dll"),
+          ]
+          with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for rel, arc in files:
+                  path = os.path.join(src, *rel.split("/"))
+                  z.write(path, arc)
+                  print("added", arc, os.path.getsize(path))
+          print("zip", dst, os.path.getsize(dst))
+          PY
+          ls -la "$ZIP"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-desktop-mcp-${{ steps.version.outputs.version }}-win64
+          path: ${{ steps.version.outputs.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Publish GitHub release
+        if: steps.version.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSET: ${{ steps.version.outputs.asset }}
+        run: |
+          cat > release_notes.md <<EOF
+          Telegram Desktop ${VERSION} fork with a loopback HTTP control channel for the MCP sidecar.
+
+          ### What's in this release
+          - \`Telegram.exe\` (Windows x64, Release build, version ${VERSION}) with the embedded control channel (\`POST /control\`, 127.0.0.1 only) and the "Import from tdata" account dialog.
+          - \`modules/x64/TelegramWidgetHelper.exe\` and \`modules/x64/d3d/d3dcompiler_47.dll\` (required runtime files).
+
+          ### Usage
+          1. Extract \`${ASSET}\`.
+          2. Set \`TDESKTOP_MCP_PORT\` (and \`TDESKTOP_MCP_TOKEN\`) before starting \`Telegram.exe\` to enable the control channel.
+          3. Run \`sidecar/telegram_mcp_server.py\` from the repository source with your MCP client.
+
+          The control channel is disabled unless \`TDESKTOP_MCP_PORT\` is set.
+
+          Built on GitHub Actions (\`windows-latest\`, x64, MSVC toolset ${TDESKTOP_TOOLSET}) from upstream \`telegramdesktop/tdesktop\` dev \`${TDESKTOP_BASE}\` (version ${VERSION}) plus the fork commits in \`patches/tdesktop/\`. Licensed under GPL-3.0. Not an official Telegram release.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading asset with --clobber"
+            gh release upload "$TAG" "$ASSET" --clobber
+          else
+            gh release create "$TAG" "$ASSET" \
+              --target "$GITHUB_SHA" \
+              --title "Telegram Desktop ${VERSION}" \
+              --notes-file release_notes.md
+          fi

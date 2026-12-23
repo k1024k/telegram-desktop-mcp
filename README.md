@@ -220,10 +220,18 @@ account with remaining story quota automatically.
 CI: `.github/workflows/mock-tests.yml` runs `python sidecar/test_mock.py` on
 ubuntu-latest and windows-latest with Python 3.11 and 3.12.
 
+Release build: `.github/workflows/release.yml` (`workflow_dispatch` or a `v*`
+tag push) builds the Windows x64 Release fork on `windows-latest` (checks out
+the upstream base commit + `git am patches/tdesktop/*.patch`, prepares and
+caches the third-party Libraries, runs `cmake --build --config Release --target
+Telegram`), packages `telegram-desktop-mcp-<version>-win64.zip`, and when
+publishing creates or updates the GitHub release for that tag.
+
 ## Repository layout
 
 ```
 .github/workflows/mock-tests.yml   offline mock-test CI
+.github/workflows/release.yml      Windows Release build + GitHub release
 public/MCP.md                      tool reference (Chinese)
 public/MCP.en.md                   tool reference (English)
 patches/tdesktop/*.patch           Telegram Desktop fork patch series (30 patches)

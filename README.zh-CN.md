@@ -168,10 +168,13 @@ python sidecar/test_write.py
 
 CI：`.github/workflows/mock-tests.yml` 在 ubuntu-latest 与 windows-latest 上用 Python 3.11 / 3.12 运行 `python sidecar/test_mock.py`。
 
+发布构建：`.github/workflows/release.yml`（`workflow_dispatch` 或推送 `v*` tag 触发）在 `windows-latest` 上构建 Windows x64 Release 版（checkout 上游基线提交 + `git am patches/tdesktop/*.patch`，准备并缓存第三方 Libraries，`cmake --build --config Release --target Telegram`），打包 `telegram-desktop-mcp-<version>-win64.zip`，发布时创建或更新该 tag 的 GitHub Release。
+
 ## 仓库结构
 
 ```
 .github/workflows/mock-tests.yml   离线 mock 测试 CI
+.github/workflows/release.yml      Windows Release 构建 + GitHub Release
 public/MCP.md                      工具文档（中文）
 public/MCP.en.md                   工具文档（英文）
 patches/tdesktop/*.patch           Telegram Desktop fork 的 patch 系列（30 个）
