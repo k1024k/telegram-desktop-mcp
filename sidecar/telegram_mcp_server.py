@@ -11488,6 +11488,13 @@ def _webhook_loop() -> None:
 
 
 def main() -> int:
+    # MCP stdio is UTF-8 JSON; the default Windows console code page
+    # (e.g. cp1252) cannot encode emoji/symbols in tool schemas.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
     log(
         f"started; control_url={control_url()} "
         f"token={'set' if control_token() else 'unset'} "
