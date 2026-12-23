@@ -8250,6 +8250,10 @@ def control_token() -> str:
     return os.environ.get("TDESKTOP_MCP_TOKEN", "").strip()
 
 
+# The control channel is always loopback; never route it through system proxies.
+_CONTROL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def call_control(
     command: str,
     args: dict[str, Any],
@@ -8282,7 +8286,7 @@ def call_control(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            with _CONTROL_OPENER.open(request, timeout=timeout) as response:
                 body = response.read()
             break
         except urllib.error.HTTPError as error:
