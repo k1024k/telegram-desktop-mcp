@@ -1,4 +1,4 @@
-From 5cd88ecd69fadb2566f092ac49dabca6d0106c62 Mon Sep 17 00:00:00 2001
+From 62224b2204d20cc1364045578ab77630c76c3063 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 05:43:24 +0800
 Subject: [PATCH 10/30] Add folders, communities, story editing, live event
@@ -15,10 +15,10 @@ Subject: [PATCH 10/30] Add folders, communities, story editing, live event
  3 files changed, 3597 insertions(+), 98 deletions(-)
 
 diff --git a/Telegram/SourceFiles/api/api_stories.cpp b/Telegram/SourceFiles/api/api_stories.cpp
-index 8ba716b217..d294f748ab 100644
+index 02412f14c0..e7a16abff5 100644
 --- a/Telegram/SourceFiles/api/api_stories.cpp
 +++ b/Telegram/SourceFiles/api/api_stories.cpp
-@@ -693,6 +693,15 @@ void Stories::notifyChanges() {
+@@ -703,6 +703,15 @@ void Stories::notifyChanges() {
  void Stories::start(not_null<Upload*> upload) {
  	++upload->generation;
  	auto &story = upload->story;
@@ -34,7 +34,7 @@ index 8ba716b217..d294f748ab 100644
  	if (!story.media) {
  		if (story.editId) {
  			sendRequest(upload, std::nullopt, false);
-@@ -991,7 +1000,10 @@ void Stories::prepared(
+@@ -1044,7 +1053,10 @@ void Stories::prepared(
  	if (!upload) {
  		return;
  	}
@@ -46,7 +46,7 @@ index 8ba716b217..d294f748ab 100644
  	const auto expected = photo ? SendMediaType::Photo : SendMediaType::File;
  	if (!result
  		|| (result->type != expected)
-@@ -1220,8 +1232,11 @@ void Stories::sendRequest(
+@@ -1273,8 +1285,11 @@ void Stories::sendRequest(
  	if (story.editId) {
  		using Flag = MTPstories_EditStory::Flag;
  		const auto editMusic = upload->music || story.removeMusic;
@@ -60,10 +60,10 @@ index 8ba716b217..d294f748ab 100644
  			| (story.editPrivacy ? Flag::f_privacy_rules : Flag())
  			| (editMusic ? Flag::f_music : Flag());
 diff --git a/Telegram/SourceFiles/api/api_stories.h b/Telegram/SourceFiles/api/api_stories.h
-index 614e7b1228..66178592cf 100644
+index c89f587fd7..a42a249dd6 100644
 --- a/Telegram/SourceFiles/api/api_stories.h
 +++ b/Telegram/SourceFiles/api/api_stories.h
-@@ -85,6 +85,7 @@ using SendStoryMedia = std::variant<
+@@ -89,6 +89,7 @@ using SendStoryMedia = std::variant<
  struct StoryToSend {
  	not_null<PeerData*> peer;
  	std::optional<SendStoryMedia> media;
@@ -71,7 +71,7 @@ index 614e7b1228..66178592cf 100644
  	TextWithTags caption;
  	UserPrivacy::Rule privacy;
  	std::vector<int> albums;
-@@ -99,6 +100,7 @@ struct StoryToSend {
+@@ -103,6 +104,7 @@ struct StoryToSend {
  	bool noForwards = false;
  	bool editCaption = false;
  	bool editPrivacy = false;

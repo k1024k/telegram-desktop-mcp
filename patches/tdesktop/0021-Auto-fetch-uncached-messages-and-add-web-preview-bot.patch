@@ -1,4 +1,4 @@
-From 1425ed4d24b3f0a51fe85e530614ed323553831c Mon Sep 17 00:00:00 2001
+From 4397ec438dbe4b13494ad159abce0bff1c5574ce Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 17:24:28 +0800
 Subject: [PATCH 21/30] Auto-fetch uncached messages and add web preview, bot

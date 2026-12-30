@@ -1,4 +1,4 @@
-From a6cfc50cb7ad3f5a8c11f74d50437d13542bdd4c Mon Sep 17 00:00:00 2001
+From 74245ddf4f5e37b9af86ace9c337f37c6cb2a150 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 22:12:59 +0800
 Subject: [PATCH 07/30] Add group admin, member restriction and moderation

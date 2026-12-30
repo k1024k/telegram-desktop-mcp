@@ -1,4 +1,4 @@
-From f1605a5b45cdbeb6643f4139e2faf968ea636e6a Mon Sep 17 00:00:00 2001
+From 73514bc7fc9dad180627a2ab461e717a74472d8d Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 22:33:36 +0800
 Subject: [PATCH 08/30] Add get_privacy_settings and set_privacy_setting

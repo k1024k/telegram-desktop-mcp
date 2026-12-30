@@ -38,7 +38,7 @@ Telegram 服务器
 
 ## 获取 Telegram Desktop fork
 
-fork 基于上游 `telegramdesktop/tdesktop` `dev` 的 `be80088b69`（2026-12-22，版本 7.5.4）：30 个提交、25 个文件、约 +50k 行。改动以两种等价形式提供：
+fork 基于上游 `telegramdesktop/tdesktop` `dev` 的 `9c7a5c6e29`（2026-12-29，版本 7.6）：30 个提交、25 个文件、约 +50k 行。改动以两种等价形式提供：
 
 - **Patch 系列** — `patches/tdesktop/0001-*.patch` … `0030-*.patch`。在干净的对应上游提交上执行：
 

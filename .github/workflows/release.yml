@@ -31,8 +31,8 @@ jobs:
     permissions:
       contents: write
     env:
-      # Upstream tdesktop commit the fork patch series is based on (Version 7.5.4).
-      TDESKTOP_BASE: be80088b699f1e9e3f1a1c1f9cc7302d97978441
+      # Upstream tdesktop commit the fork patch series is based on (Version 7.6).
+      TDESKTOP_BASE: 9c7a5c6e2981217889822d18931b10a25316fadd
       TDESKTOP_SDK: "10.0.26100.0"
       TDESKTOP_TOOLSET: "14.44"
       PREPARE_PATH: Telegram/build/prepare/prepare.py

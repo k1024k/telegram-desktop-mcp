@@ -1,4 +1,4 @@
-From 62ebfc3e22750d2c7bfe5b8a56d98bc58ba0e183 Mon Sep 17 00:00:00 2001
+From 04ae2b7404c49170f77f518463b2aef698fb5818 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 17:01:29 +0800
 Subject: [PATCH 01/30] Add HTTP control channel, tdata import UI, and account
@@ -6,7 +6,7 @@ Subject: [PATCH 01/30] Add HTTP control channel, tdata import UI, and account
 
 ---
  Telegram/CMakeLists.txt                       |     8 +
- Telegram/Resources/langs/lang.strings         |    23 +
+ Telegram/Resources/langs/lang.strings         |    22 +
  .../SourceFiles/boxes/tdata_import_box.cpp    |   357 +
  Telegram/SourceFiles/boxes/tdata_import_box.h |    20 +
  Telegram/SourceFiles/control/control_api.cpp  | 24687 ++++++++++++++++
@@ -24,7 +24,7 @@ Subject: [PATCH 01/30] Add HTTP control channel, tdata import UI, and account
  Telegram/SourceFiles/tgw/tgw_storage.cpp      |     8 +-
  .../SourceFiles/window/window_logout_box.cpp  |    17 +
  cmake                                         |     2 +-
- 19 files changed, 26775 insertions(+), 13 deletions(-)
+ 19 files changed, 26774 insertions(+), 13 deletions(-)
  create mode 100644 Telegram/SourceFiles/boxes/tdata_import_box.cpp
  create mode 100644 Telegram/SourceFiles/boxes/tdata_import_box.h
  create mode 100644 Telegram/SourceFiles/control/control_api.cpp
@@ -35,10 +35,10 @@ Subject: [PATCH 01/30] Add HTTP control channel, tdata import UI, and account
  create mode 100644 Telegram/SourceFiles/main/tdata_import.h
 
 diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
-index 7152f84a84..2f0b37389c 100644
+index 883c51004e..93607bbb94 100644
 --- a/Telegram/CMakeLists.txt
 +++ b/Telegram/CMakeLists.txt
-@@ -516,6 +516,8 @@ PRIVATE
+@@ -543,6 +543,8 @@ PRIVATE
      boxes/sticker_set_box.h
      boxes/stickers_box.cpp
      boxes/stickers_box.h
@@ -47,7 +47,7 @@ index 7152f84a84..2f0b37389c 100644
      boxes/transfer_gift_box.cpp
      boxes/transfer_gift_box.h
      boxes/compose_ai_box.cpp
-@@ -1776,10 +1778,16 @@ PRIVATE
+@@ -1898,10 +1900,16 @@ PRIVATE
      main/main_session.h
      main/main_session_settings.cpp
      main/main_session_settings.h
@@ -65,13 +65,13 @@ index 7152f84a84..2f0b37389c 100644
      media/audio/media_audio.h
      media/audio/media_audio_edit.cpp
 diff --git a/Telegram/Resources/langs/lang.strings b/Telegram/Resources/langs/lang.strings
-index 5f6d2e25b4..a0c06abdd1 100644
+index b1b82be76e..1876425bbf 100644
 --- a/Telegram/Resources/langs/lang.strings
 +++ b/Telegram/Resources/langs/lang.strings
-@@ -9749,4 +9749,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
- "lng_dictation_all_styles" = "All Styles";
- "lng_dictation_original" = "Restore Original";
- 
+@@ -9918,5 +9918,27 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ "lng_agent_effort_invalid" = "This effort is not available for the model.";
+ "lng_agent_provider_invalid" = "This AI provider is not available.";
+ "lng_agent_key_missing" = "Connect an API key for this provider first.";
 +"lng_tdata_import_title" = "Import from tdata";
 +"lng_tdata_import_about" = "Add accounts from another Telegram Desktop tdata folder.";
 +"lng_tdata_import_choose_folder" = "Choose tdata folder";
@@ -94,7 +94,7 @@ index 5f6d2e25b4..a0c06abdd1 100644
 +"lng_tdata_import_result_failed" = "Failed: user {user}: {error}";
 +"lng_tdata_import_result_unreadable" = "Failed: account {index}: {error}";
 +"lng_tdata_import_result_skipped" = "Skipped: user {user} — already logged in (account {existing})";
-+
+ 
  // Keys finished
 diff --git a/Telegram/SourceFiles/boxes/tdata_import_box.cpp b/Telegram/SourceFiles/boxes/tdata_import_box.cpp
 new file mode 100644
@@ -25957,26 +25957,26 @@ index 0000000000..13d3783e4e
 +
 +} // namespace Control
 diff --git a/Telegram/SourceFiles/core/application.cpp b/Telegram/SourceFiles/core/application.cpp
-index b74858522f..792cfdb385 100644
+index 9c81772de1..f8c9385445 100644
 --- a/Telegram/SourceFiles/core/application.cpp
 +++ b/Telegram/SourceFiles/core/application.cpp
-@@ -66,6 +66,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+@@ -68,6 +68,7 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
  #include "main/main_account.h"
  #include "main/main_domain.h"
  #include "main/main_session.h"
 +#include "control/control_server.h"
- #include "media/view/media_view_overlay_widget.h"
- #include "media/view/media_view_open_common.h"
- #include "mtproto/mtproto_dc_options.h"
-@@ -169,6 +170,7 @@ struct Application::Private {
+ #include "mainwidget.h"
+ #include "media/audio/media_audio_track.h"
+ #include "media/clip/media_clip_reader.h" // For Media::Clip::Finish().
+@@ -171,6 +172,7 @@ struct Application::Private {
  	Settings settings;
  	Stickers::EmojiImages emojiImages;
  	std::unique_ptr<ProxyRotationManager> proxyRotation;
 +	std::unique_ptr<Control::Server> controlServer;
  };
  
- Application::Application()
-@@ -271,6 +273,7 @@ void Application::closeAdditionalWindows() {
+ Application::Application(Cli::Activation &activation)
+@@ -274,6 +276,7 @@ void Application::closeAdditionalWindows() {
  }
  
  Application::~Application() {
@@ -25984,7 +25984,7 @@ index b74858522f..792cfdb385 100644
  	if (_savedWindows) {
  		_savedWindows->writeNow();
  	}
-@@ -459,6 +462,7 @@ void Application::run() {
+@@ -463,6 +466,7 @@ void Application::run() {
  	DEBUG_LOG(("Application Info: window created..."));
  
  	startDomain();
@@ -25993,7 +25993,7 @@ index b74858522f..792cfdb385 100644
  
  	_lastActivePrimaryWindow->firstShow();
 diff --git a/Telegram/SourceFiles/main/main_domain.cpp b/Telegram/SourceFiles/main/main_domain.cpp
-index 40cf83a21a..249dd585dd 100644
+index 25a61dff23..4664f9d4ab 100644
 --- a/Telegram/SourceFiles/main/main_domain.cpp
 +++ b/Telegram/SourceFiles/main/main_domain.cpp
 @@ -153,6 +153,7 @@ void Domain::accountAddedInStorage(AccountWithIndex accountWithIndex) {
@@ -26013,7 +26013,7 @@ index 40cf83a21a..249dd585dd 100644
  
  	static const auto cloneConfig = [](const MTP::Config &config) {
  		return std::make_unique<MTP::Config>(config);
-@@ -632,13 +633,7 @@ void Domain::scheduleWriteAccounts() {
+@@ -634,13 +635,7 @@ void Domain::scheduleWriteAccounts() {
  }
  
  int Domain::maxAccounts() const {
@@ -26878,7 +26878,7 @@ index 0000000000..5570722d21
 +} // namespace TdataImport
 +} // namespace Main
 diff --git a/Telegram/SourceFiles/settings/sections/settings_information.cpp b/Telegram/SourceFiles/settings/sections/settings_information.cpp
-index 39aa4fb80c..c065ceda96 100644
+index 8495fa1fca..763d195679 100644
 --- a/Telegram/SourceFiles/settings/sections/settings_information.cpp
 +++ b/Telegram/SourceFiles/settings/sections/settings_information.cpp
 @@ -17,11 +17,13 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
@@ -26912,7 +26912,7 @@ index 39aa4fb80c..c065ceda96 100644
  	base::flat_map<
  		not_null<::Main::Account*>,
  		base::unique_qptr<Ui::SettingsButton>> _watched;
-@@ -990,6 +995,7 @@ Ui::RpWidget *AccountsList::addAccountButton() const {
+@@ -993,6 +998,7 @@ Ui::RpWidget *AccountsList::addAccountButton() const {
  
  void AccountsList::setup() {
  	_addAccount = setupAdd();
@@ -26920,7 +26920,7 @@ index 39aa4fb80c..c065ceda96 100644
  
  	rpl::single(rpl::empty) | rpl::then(
  		Core::App().domain().accountsChanges()
-@@ -1103,6 +1109,40 @@ not_null<Ui::SlideWrap<Ui::SettingsButton>*> AccountsList::setupAdd() {
+@@ -1106,6 +1112,40 @@ not_null<Ui::SlideWrap<Ui::SettingsButton>*> AccountsList::setupAdd() {
  	return result;
  }
  
@@ -26961,7 +26961,7 @@ index 39aa4fb80c..c065ceda96 100644
  void AccountsList::rebuild() {
  	const auto inner = _outer->insert(
  		_outerIndex,
-@@ -1192,8 +1232,13 @@ void AccountsList::rebuild() {
+@@ -1195,8 +1235,13 @@ void AccountsList::rebuild() {
  		std::max(1, count - premiumLimit));
  
  	_addAccount->toggle(
@@ -26977,7 +26977,7 @@ index 39aa4fb80c..c065ceda96 100644
  	_reorder->start();
  }
 diff --git a/Telegram/SourceFiles/settings/sections/settings_main.cpp b/Telegram/SourceFiles/settings/sections/settings_main.cpp
-index 3485bb06ca..d2110067f1 100644
+index 6981c2c160..293ba61bed 100644
 --- a/Telegram/SourceFiles/settings/sections/settings_main.cpp
 +++ b/Telegram/SourceFiles/settings/sections/settings_main.cpp
 @@ -19,9 +19,11 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
@@ -26992,7 +26992,7 @@ index 3485bb06ca..d2110067f1 100644
  #include "data/components/credits.h"
  #include "data/components/promo_suggestions.h"
  #include "data/data_chat_filters.h"
-@@ -698,6 +700,18 @@ void Main::fillTopBarMenu(const Ui::Menu::MenuCallback &addAction) {
+@@ -716,6 +718,18 @@ void Main::fillTopBarMenu(const Ui::Menu::MenuCallback &addAction) {
  			Core::App().setActivePrimaryWindow(&controller()->window());
  			Core::App().domain().addActivated(MTP::Environment{});
  		}, &st::menuIconAddAccount);

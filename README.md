@@ -55,7 +55,7 @@ Telegram servers
 ## Getting the Telegram Desktop fork
 
 The fork is based on upstream `telegramdesktop/tdesktop` `dev` at
-`be80088b69` (2026-12-22, version 7.5.4): 30 commits, 25 files, about +50k
+`9c7a5c6e29` (2026-12-29, version 7.6): 30 commits, 25 files, about +50k
 lines. The changes are shipped in two equivalent forms:
 
 - **Patch series** — `patches/tdesktop/0001-*.patch` … `0030-*.patch`. On a

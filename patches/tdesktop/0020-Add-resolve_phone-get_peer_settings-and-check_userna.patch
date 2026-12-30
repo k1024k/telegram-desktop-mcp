@@ -1,4 +1,4 @@
-From d5f8dd6b35f4df09fe3ad549b544c07596097e48 Mon Sep 17 00:00:00 2001
+From 965c04138854c7b9ff5889a6f7a5004e6f97c4b8 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 17:01:22 +0800
 Subject: [PATCH 20/30] Add resolve_phone, get_peer_settings and check_username

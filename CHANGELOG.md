@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The full per-tool
 reference lives in [public/MCP.en.md](public/MCP.en.md) (English) and
 [public/MCP.md](public/MCP.md) (Chinese).
 
+## v7.6 — 2026-12-30
+
+- Rebased the Telegram Desktop fork onto upstream `dev` `9c7a5c6e29`
+  ("Version 7.6.", 2026-12-29); patch series regenerated against that base.
+- Sidecar unchanged (v0.60.0, 336 tools).
+
 ## v7.5.4 — 2026-12-23
 
 - Rebased the Telegram Desktop fork onto upstream `dev` `be80088b69`

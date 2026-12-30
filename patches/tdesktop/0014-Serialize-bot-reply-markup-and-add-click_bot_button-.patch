@@ -1,4 +1,4 @@
-From ffd5fd3b7f0c258707d470e5d42d11c9ec52c0d4 Mon Sep 17 00:00:00 2001
+From 41ded34c3917311fae9214f8894e9ea2c20e47a4 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 07:42:22 +0800
 Subject: [PATCH 14/30] Serialize bot reply markup and add click_bot_button

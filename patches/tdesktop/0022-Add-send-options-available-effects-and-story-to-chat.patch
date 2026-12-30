@@ -1,4 +1,4 @@
-From f257f890be28bec14dec19112a17a6b8de8a59b4 Mon Sep 17 00:00:00 2001
+From be28aceb07dcebfd226e7294e4bdc54301047779 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 20:19:51 +0800
 Subject: [PATCH 22/30] Add send options, available effects and story-to-chat
@@ -12,7 +12,7 @@ Subject: [PATCH 22/30] Add send options, available effects and story-to-chat
  4 files changed, 691 insertions(+), 43 deletions(-)
 
 diff --git a/Telegram/SourceFiles/api/api_common.h b/Telegram/SourceFiles/api/api_common.h
-index c4b622d587..eb27129f6c 100644
+index 3c3b5544be..5398bb5436 100644
 --- a/Telegram/SourceFiles/api/api_common.h
 +++ b/Telegram/SourceFiles/api/api_common.h
 @@ -35,6 +35,7 @@ struct SendOptions {
@@ -24,10 +24,10 @@ index c4b622d587..eb27129f6c 100644
  	bool mediaSpoiler = false;
  	bool welcomeTemplate = false;
 diff --git a/Telegram/SourceFiles/api/api_sending.cpp b/Telegram/SourceFiles/api/api_sending.cpp
-index 5cc4c0d986..9d730b7727 100644
+index 7b6b1bc16a..76e5efdb93 100644
 --- a/Telegram/SourceFiles/api/api_sending.cpp
 +++ b/Telegram/SourceFiles/api/api_sending.cpp
-@@ -99,6 +99,9 @@ void InnerFillMessagePostFlags(
+@@ -100,6 +100,9 @@ void InnerFillMessagePostFlags(
  		flags |= MessageFlag::InvertMedia;
  		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
  	}
@@ -37,7 +37,7 @@ index 5cc4c0d986..9d730b7727 100644
  	if (starsPaid) {
  		options.starsApproved -= starsPaid;
  		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
-@@ -614,6 +617,9 @@ void SendMusicSelectionBatch(
+@@ -617,6 +620,9 @@ void SendMusicSelectionBatch(
  			if (action.options.invertCaption) {
  				sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
  			}
@@ -47,7 +47,7 @@ index 5cc4c0d986..9d730b7727 100644
  			if (batchStarsPaid) {
  				sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
  			}
-@@ -667,6 +673,7 @@ void SendMusicSelectionBatch(
+@@ -671,6 +677,7 @@ void SendMusicSelectionBatch(
  			| (action.options.invertCaption
  				? Flag::f_invert_media
  				: Flag(0))
@@ -55,7 +55,7 @@ index 5cc4c0d986..9d730b7727 100644
  			| (batchStarsPaid ? Flag::f_allow_paid_stars : Flag(0));
  
  		auto media = QVector<MTPInputSingleMedia>();
-@@ -920,6 +927,9 @@ bool SendDice(MessageToSend &message) {
+@@ -917,6 +924,9 @@ bool SendDice(MessageToSend &message) {
  		flags |= MessageFlag::InvertMedia;
  		sendFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
  	}
@@ -65,7 +65,7 @@ index 5cc4c0d986..9d730b7727 100644
  	const auto starsPaid = std::min(
  		peer->starsPerMessageChecked(),
  		action.options.starsApproved);
-@@ -1054,6 +1064,12 @@ MTPmessages_SendMedia::Flags PrepareSendMedia(
+@@ -1052,6 +1062,12 @@ MTPmessages_SendMedia::Flags PrepareSendMedia(
  	if (action.options.suggest) {
  		sendFlags |= MTPmessages_SendMedia::Flag::f_suggested_post;
  	}
@@ -79,10 +79,10 @@ index 5cc4c0d986..9d730b7727 100644
  		action.options.starsApproved -= starsPaid;
  		sendFlags |= MTPmessages_SendMedia::Flag::f_allow_paid_stars;
 diff --git a/Telegram/SourceFiles/apiwrap.cpp b/Telegram/SourceFiles/apiwrap.cpp
-index cabaf757e1..09fa531d67 100644
+index 16c5cd5b63..001dc4a445 100644
 --- a/Telegram/SourceFiles/apiwrap.cpp
 +++ b/Telegram/SourceFiles/apiwrap.cpp
-@@ -4259,6 +4259,9 @@ FullMsgId ApiWrap::forwardMessages(
+@@ -4273,6 +4273,9 @@ FullMsgId ApiWrap::forwardMessages(
  	if (sendAs) {
  		sendFlags |= SendFlag::f_send_as;
  	}
@@ -92,7 +92,7 @@ index cabaf757e1..09fa531d67 100644
  	if (action.options.suggest) {
  		sendFlags |= SendFlag::f_suggested_post;
  	}
-@@ -5012,6 +5015,9 @@ void ApiWrap::sendRichMessage(
+@@ -5078,6 +5081,9 @@ void ApiWrap::sendRichMessage(
  	if (action.options.suggest) {
  		sendFlags |= Flag::f_suggested_post;
  	}
@@ -102,7 +102,7 @@ index cabaf757e1..09fa531d67 100644
  	if (starsPaid) {
  		sendFlags |= Flag::f_allow_paid_stars;
  	}
-@@ -5252,6 +5258,10 @@ void ApiWrap::sendMessage(
+@@ -5325,6 +5331,10 @@ void ApiWrap::sendMessage(
  			sendFlags |= MTPmessages_SendMessage::Flag::f_invert_media;
  			mediaFlags |= MTPmessages_SendMedia::Flag::f_invert_media;
  		}
@@ -113,7 +113,7 @@ index cabaf757e1..09fa531d67 100644
  		if (silentPost) {
  			sendFlags |= MTPmessages_SendMessage::Flag::f_silent;
  			mediaFlags |= MTPmessages_SendMedia::Flag::f_silent;
-@@ -5842,6 +5852,7 @@ void ApiWrap::sendMediaWithRandomId(
+@@ -5928,6 +5938,7 @@ void ApiWrap::sendMediaWithRandomId(
  		| (options.effectId ? Flag::f_effect : Flag(0))
  		| (options.suggest ? Flag::f_suggested_post : Flag(0))
  		| (options.invertCaption ? Flag::f_invert_media : Flag(0))
@@ -121,7 +121,7 @@ index cabaf757e1..09fa531d67 100644
  		| (starsPaid ? Flag::f_allow_paid_stars : Flag(0));
  
  	auto &histories = history->owner().histories();
-@@ -5934,6 +5945,7 @@ void ApiWrap::sendMultiPaidMedia(
+@@ -6028,6 +6039,7 @@ void ApiWrap::sendMultiPaidMedia(
  		| (options.effectId ? Flag::f_effect : Flag(0))
  		| (options.suggest ? Flag::f_suggested_post : Flag(0))
  		| (options.invertCaption ? Flag::f_invert_media : Flag(0))
@@ -129,7 +129,7 @@ index cabaf757e1..09fa531d67 100644
  		| (starsPaid ? Flag::f_allow_paid_stars : Flag(0));
  
  	auto &histories = history->owner().histories();
-@@ -6102,6 +6114,7 @@ void ApiWrap::sendAlbumIfReady(not_null<SendingAlbum*> album) {
+@@ -6198,6 +6210,7 @@ void ApiWrap::sendAlbumIfReady(not_null<SendingAlbum*> album) {
  			: Flag(0))
  		| (album->options.effectId ? Flag::f_effect : Flag(0))
  		| (album->options.invertCaption ? Flag::f_invert_media : Flag(0))

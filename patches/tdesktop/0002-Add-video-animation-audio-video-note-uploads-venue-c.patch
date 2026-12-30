@@ -1,4 +1,4 @@
-From 786a91be322b37806143ee114d249f842fa845be Mon Sep 17 00:00:00 2001
+From 1cbf20177711e4aa6f1e38c5323491f55deb69a6 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 18:43:17 +0800
 Subject: [PATCH 02/30] Add video/animation/audio/video-note uploads, venue,
@@ -1041,10 +1041,10 @@ index 5c8a9ecae5..7a579209d3 100644
  				result.insert(u"send_id"_q, state->record->id);
  				if (state->record->itemId) {
 diff --git a/Telegram/SourceFiles/storage/localimageloader.cpp b/Telegram/SourceFiles/storage/localimageloader.cpp
-index 37d641803f..dbb10071ea 100644
+index 244ab96c7e..a63e59bc43 100644
 --- a/Telegram/SourceFiles/storage/localimageloader.cpp
 +++ b/Telegram/SourceFiles/storage/localimageloader.cpp
-@@ -966,9 +966,6 @@ void FileLoadTask::process(ProcessArgs &&args) {
+@@ -968,9 +968,6 @@ void FileLoadTask::process(ProcessArgs &&args) {
  			isVideo = true;
  			auto coverWidth = video->thumbnail.width();
  			auto coverHeight = video->thumbnail.height();
