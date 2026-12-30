@@ -1,4 +1,4 @@
-From 57e4bc7aa12d9bf16871464ede9540e72ea955cb Mon Sep 17 00:00:00 2001
+From b37bbfc416189619e2ddb81e2318cb577ad23fca Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 08:08:03 +0800
 Subject: [PATCH 15/30] Add get_bot_menu_button command

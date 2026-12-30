@@ -1,4 +1,4 @@
-From 04ae2b7404c49170f77f518463b2aef698fb5818 Mon Sep 17 00:00:00 2001
+From f4db87f41dbae6e2633e56ca2b624e03455a357e Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 17:01:29 +0800
 Subject: [PATCH 01/30] Add HTTP control channel, tdata import UI, and account
@@ -23,8 +23,7 @@ Subject: [PATCH 01/30] Add HTTP control channel, tdata import UI, and account
  .../SourceFiles/storage/storage_domain.cpp    |     4 +-
  Telegram/SourceFiles/tgw/tgw_storage.cpp      |     8 +-
  .../SourceFiles/window/window_logout_box.cpp  |    17 +
- cmake                                         |     2 +-
- 19 files changed, 26774 insertions(+), 13 deletions(-)
+ 18 files changed, 26773 insertions(+), 12 deletions(-)
  create mode 100644 Telegram/SourceFiles/boxes/tdata_import_box.cpp
  create mode 100644 Telegram/SourceFiles/boxes/tdata_import_box.h
  create mode 100644 Telegram/SourceFiles/control/control_api.cpp
@@ -27087,13 +27086,6 @@ index 7bf4d22ff5..fdc3e5bf6f 100644
  		}
  		const auto openSettings = [=](Settings::Type section) {
  			window->invokeForSessionController(
-diff --git a/cmake b/cmake
-index e2dddf0093..248e20e11a 160000
---- a/cmake
-+++ b/cmake
-@@ -1 +1 @@
--Subproject commit e2dddf0093534fc458b9d31ea34b6a9a6c0c1be2
-+Subproject commit 248e20e11a0d0058aec39bec096e5737b61f013c
 -- 
 2.54.0.windows.1
 

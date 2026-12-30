@@ -1,4 +1,4 @@
-From 3e844064ffecb53dafdd3cc6493228edf32d30f2 Mon Sep 17 00:00:00 2001
+From 2e3d937113905f956d9d96c625b679d4f8a5ebc0 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 08:54:44 +0800
 Subject: [PATCH 17/30] Parse terminate_session hash as uint64

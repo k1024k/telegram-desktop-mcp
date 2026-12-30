@@ -1,4 +1,4 @@
-From fd17db1b5d63eab325a7ad139e9e8f1e1bee92de Mon Sep 17 00:00:00 2001
+From 688f2278d0391dcb3d02a17345dd4bc584d8167e Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Tue, 22 Dec 2026 07:03:07 +0800
 Subject: [PATCH 13/30] Add logout_account and delete_account commands

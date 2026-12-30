@@ -1,4 +1,4 @@
-From 779dac1220b027b283609c95973a631a0fdef70c Mon Sep 17 00:00:00 2001
+From 9266677caa56402dea50ad9c0f96e72158b542b4 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Wed, 23 Dec 2026 02:37:51 +0800
 Subject: [PATCH 27/30] Expose encrypted_requests_disabled in active sessions

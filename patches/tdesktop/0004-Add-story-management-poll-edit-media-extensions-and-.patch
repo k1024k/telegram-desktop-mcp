@@ -1,4 +1,4 @@
-From b657fd8153ffcb0af69d5b791c541bd0fe752bc9 Mon Sep 17 00:00:00 2001
+From 679fecbdc12be38fe2a2f5a78de9af502b48430b Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 19:55:18 +0800
 Subject: [PATCH 04/30] Add story management, poll/edit media extensions and

@@ -8,6 +8,8 @@ reference lives in [public/MCP.en.md](public/MCP.en.md) (English) and
 
 - Rebased the Telegram Desktop fork onto upstream `dev` `9c7a5c6e29`
   ("Version 7.6.", 2026-12-29); patch series regenerated against that base.
+- Dropped the fork's local `cmake` submodule pointer change so builds (including
+  the GitHub Actions release workflow) use upstream `desktop-app/cmake_helpers`.
 - Sidecar unchanged (v0.60.0, 336 tools).
 
 ## v7.5.4 — 2026-12-23

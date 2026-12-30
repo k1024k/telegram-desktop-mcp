@@ -1,4 +1,4 @@
-From 8a8979b8a890aa63619c643c77af9c98203c0eb3 Mon Sep 17 00:00:00 2001
+From cd629d1cca04b6dd9f5de65c69f49f384b0051c4 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 20:17:21 +0800
 Subject: [PATCH 05/30] Add story privacy exceptions and switch_account command

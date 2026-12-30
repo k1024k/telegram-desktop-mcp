@@ -1,4 +1,4 @@
-From 259e75c6fe6bf0e997d0f8dcc7162e6b87e95c93 Mon Sep 17 00:00:00 2001
+From 9fd766bc0e3cde00e7a734c4b22954148861dac9 Mon Sep 17 00:00:00 2001
 From: Pupuppp <kkkoneg@163.com>
 Date: Mon, 21 Dec 2026 22:50:12 +0800
 Subject: [PATCH 09/30] Add delete_dialog command to remove conversations
